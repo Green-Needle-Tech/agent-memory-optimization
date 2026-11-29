@@ -1217,3 +1217,348 @@ class TestL3StalePageLintTrigger:
                     daily_memory_optimization._check_l3_wiki(issues)
                     assert len(issues) == 1
                     assert issues[0].code == "L3_WIKI_CHECK_FAILED"
+
+
+# ============================================================================
+# Audit regressions (offload, records, daily optimization)
+# ============================================================================
+
+class TestAuditFixes:
+    def test_offload_dry_run_never_retains_to_l2(self, tmp_path):
+        """Safety invariant #6: dry-run mode must never mutate Hindsight (L2)."""
+        mem_file = tmp_path / "MEMORY.md"
+        mem_file.write_text(
+            "IrisBot: Linux 6.8 host\n§\nCompleted task from last month\n§\n",
+            encoding="utf-8",
+        )
+        with patch.object(memory_offload, "MEMORY_FILE", mem_file), \
+             patch.object(memory_offload, "LOCK_FILE", mem_file.with_suffix(".lock")), \
+             patch.object(memory_offload, "CAPACITY_MAX", 40), \
+             patch.object(memory_offload.memory_heuristics, "is_dry_run", return_value=True), \
+             patch.object(memory_offload, "hindsight_health_check", return_value=True), \
+             patch.object(memory_offload, "hindsight_recall_check", return_value=False), \
+             patch.object(memory_offload, "hindsight_retain") as mock_retain:
+            memory_offload._do_offload()
+            mock_retain.assert_not_called()
+            assert "Completed task from last month" in mem_file.read_text(encoding="utf-8")
+
+    def test_offload_classifies_only_once_with_fallback(self, tmp_path):
+        """_do_offload should call classify_importance_detailed once even when fallback runs."""
+        mem_file = tmp_path / "MEMORY.md"
+        entries = ["IrisBot: Linux host", "Current active model is gpt-5 on server"]
+        mem_file.write_text("".join(f"{e}\n§\n" for e in entries), encoding="utf-8")
+        decisions = [
+            _decision(0, "essential", 100, ("RULE_ESSENTIAL_PREFIX",)),
+            _decision(1, "essential", 4, ("SCORE_ACTIVE_STATE",)),
+        ]
+        with patch.object(memory_offload, "MEMORY_FILE", mem_file), \
+             patch.object(memory_offload, "LOCK_FILE", mem_file.with_suffix(".lock")), \
+             patch.object(memory_offload, "BACKUP_DIR", tmp_path / ".backups"), \
+             patch.object(memory_offload, "CAPACITY_MAX", 30), \
+             patch.object(memory_offload, "hindsight_health_check", return_value=True), \
+             patch.object(memory_offload, "hindsight_recall_check", return_value=False), \
+             patch.object(memory_offload, "hindsight_retain", return_value=True), \
+             patch.object(memory_offload.memory_heuristics, "classify_importance_detailed",
+                          return_value=decisions) as mock_classify:
+            memory_offload._do_offload()
+            mock_classify.assert_called_once()
+
+    def test_scan_batch_paginates_experience_memories(self, tmp_path):
+        """get_scan_batch must advance through BOTH world and experience memories."""
+        world = [memory_records.MemoryRecord(id=f"w{i}", content=f"world {i}", fact_type="world")
+                 for i in range(3)]
+        exp = [memory_records.MemoryRecord(id=f"e{i}", content=f"exp {i}", fact_type="experience")
+               for i in range(4)]
+
+        def fake_list(fact_type=None, state="valid", limit=200, offset=0, tags=None):
+            src = world if fact_type == "world" else exp
+            return src[offset:offset + limit], len(src)
+
+        cursor_file = tmp_path / "cursor.json"
+        seen_ids = []
+        with patch.object(memory_records, "SCAN_CURSOR_FILE", cursor_file), \
+             patch.object(memory_records, "list_memories", side_effect=fake_list):
+            for _ in range(4):
+                batch, total, new_offset = memory_records.get_scan_batch(max_records=2)
+                assert total == 7
+                seen_ids.extend(r.id for r in batch)
+                memory_records.commit_scan_cursor(new_offset, len(batch))
+        assert seen_ids == ["w0", "w1", "w2", "e0", "e1", "e2", "e3"]
+
+    def test_redact_pii_synthetic_patterns(self):
+        # Synthetic RFC-2606 / test-only strings (not real secrets)
+        raw = (
+            "Mail alice@example.com from 192.0.2.42 using "
+            "sk-or-v1-1234567890abcdef1234567890abcdef and apikey-1234567890abcdefghij"
+        )
+        redacted = memory_records.redact_pii(raw)
+        assert "alice@example.com" not in redacted
+        assert "192.0.2.42" not in redacted
+        assert "sk-or-v1-" not in redacted
+        assert "apikey-1234567890" not in redacted
+        assert redacted.count("[API_KEY]") == 2
+        assert "[EMAIL]" in redacted
+        assert "[IP]" in redacted
+
+    def test_dedup_invalidated_filtered_before_contradiction_scan_and_summary_resolves(self):
+        """Step 8 filters dedup-invalidated IDs before Step 9, and summary issues auto-resolve."""
+        memories = [
+            {"id": "m1", "content": "Hindsight port is 8888.", "created_at": "2026-07-01"},
+            {"id": "m2", "content": "Hindsight port is 8888.", "created_at": "2026-08-01"},
+            {"id": "m3", "content": "Hindsight port is 9999.", "created_at": "2026-09-01"},
+        ]
+        seen_in_contradiction = []
+
+        def fake_contradictions(issues, memories=None):
+            seen_in_contradiction.extend(m["id"] for m in (memories or []))
+
+        issues = []
+        args = daily_memory_optimization.argparse.Namespace(dry_run=False)
+        with patch.object(daily_memory_optimization, "cleanup_smoke_tests"), \
+             patch.object(daily_memory_optimization, "recall_all_recent", return_value=memories), \
+             patch.object(daily_memory_optimization, "_pending_scan_cursor_offset", None), \
+             patch.object(daily_memory_optimization, "invalidate_memory", return_value=True), \
+             patch.object(daily_memory_optimization.memory_heuristics, "audit_log"), \
+             patch.object(daily_memory_optimization, "heuristic_contradiction_scan",
+                          side_effect=fake_contradictions):
+            daily_memory_optimization._run_heuristic_passes(args, issues)
+
+        # m1 is older duplicate of m2 -> invalidated in step 7 -> excluded before step 9!
+        assert "m1" not in seen_in_contradiction
+        assert set(seen_in_contradiction) == {"m2", "m3"}
+        # Post-action dedup summary issue must resolve cleanly (no Telegram spam)
+        resolved, unresolved = daily_memory_optimization.try_resolve_issues_with_rules(issues)
+        assert len(resolved) == 1
+        assert len(unresolved) == 0
+
+    def test_prune_user_md_never_offloads_secret_or_pin(self, tmp_path):
+        user_file = tmp_path / "USER.md"
+        quarantined_entry = "password=example_value from old migration"
+        pinned_entry = "[pin] completed task checklist"
+        offload_entry = "Old completed task resolved on 2026-08-01"
+        user_file.write_text(
+            f"{quarantined_entry}\n§\n{pinned_entry}\n§\n{offload_entry}\n§\n",
+            encoding="utf-8",
+        )
+        issue = daily_memory_optimization.Issue(
+            code="L1_USER_NEAR_CAPACITY", severity="warning", message="USER.md near cap"
+        )
+        with patch.object(daily_memory_optimization, "ALLOW_DESTRUCTIVE", True), \
+             patch.object(daily_memory_optimization, "USER_FILE", user_file), \
+             patch.object(daily_memory_optimization.memory_offload, "hindsight_recall_check",
+                          return_value=False), \
+             patch.object(daily_memory_optimization.memory_offload, "hindsight_retain",
+                          return_value=True):
+            resolved, unresolved = daily_memory_optimization.try_resolve_issues_with_rules([issue])
+        assert len(resolved) == 1 and len(unresolved) == 0
+        remaining = user_file.read_text(encoding="utf-8")
+        assert quarantined_entry in remaining
+        assert pinned_entry in remaining
+        assert offload_entry not in remaining
+
+    def test_extract_lint_counts_no_double_counting_and_ignores_bool(self):
+        payload = {
+            "pages_scanned": True,  # bool should be ignored as int
+            "pages": ["a.md", "b.md"],
+            "summary": {"error": 1, "warning": 2, "info": 0},
+            "issues": [
+                {"severity": "error", "title": "Broken link"},
+                {"severity": "warning", "page": "a.md", "message": "Long page"},
+                {"severity": "warning", "page": "b.md", "message": "Missing tag"},
+            ],
+        }
+        pages, counts = daily_memory_optimization._extract_lint_counts(payload)
+        assert pages == 2
+        assert counts == {"error": 1, "warning": 2, "info": 0}
+        samples = daily_memory_optimization._extract_lint_issues(payload)
+        assert samples[0] == "Broken link [error]"  # no "Broken link: Broken link"
+
+    def test_parse_frontmatter_ignores_body_updated_line(self):
+        body_only = "# Heading\n\nupdated: 2020-01-01\n"
+        assert daily_memory_optimization._parse_frontmatter_updated(body_only) is None
+        fm_and_body = "---\ntitle: Doc\n---\nupdated: 2020-01-01\n"
+        assert daily_memory_optimization._parse_frontmatter_updated(fm_and_body) is None
+
+    def test_get_hindsight_version_handles_prefix_and_prerelease(self):
+        with patch.object(daily_memory_optimization, "http",
+                          return_value=(200, {"api_version": "v0.9.1-rc1"})):
+            raw, parts = daily_memory_optimization._get_hindsight_version()
+        assert raw == "v0.9.1-rc1"
+        assert parts == (0, 9, 1)
+
+    def test_check_l3_wiki_deduplicates_same_directory(self, tmp_path):
+        wiki = tmp_path / "wiki"
+        wiki.mkdir()
+        old = time.time() - 120 * 86400
+        for i in range(5):
+            p = wiki / f"p{i}.md"
+            p.write_text("body\n", encoding="utf-8")
+            os.utime(p, (old, old))
+        with patch.object(daily_memory_optimization, "KB_DIR", wiki), \
+             patch.object(daily_memory_optimization, "WIKI_DIR", wiki), \
+             patch.object(daily_memory_optimization, "_run_lint_command",
+                          return_value=(None, None)) as mock_run:
+            issues = []
+            daily_memory_optimization._check_l3_wiki(issues)
+            mock_run.assert_called_once()
+
+    def test_run_lint_command_returns_none_when_wrapper_missing(self, tmp_path):
+        with patch.object(daily_memory_optimization, "HERMES_HOME", tmp_path), \
+             patch("shutil.which", return_value=None):
+            proc, kind = daily_memory_optimization._run_lint_command(tmp_path)
+        assert proc is None and kind is None
+
+
+# ============================================================================
+# L1 full-essential optimization (self-dedup, supersession, pointer compaction)
+# ============================================================================
+
+class TestL1CapacityOptimization:
+    def test_l1_self_dedup_frees_space_without_offloading_essentials(self, tmp_path):
+        """Duplicate hard-kept entries in MEMORY.md collapse directly without touching L2."""
+        mem_file = tmp_path / "MEMORY.md"
+        entries = [
+            "IrisBot: Linux 6.8 host with 4vCPU and 16GB RAM",
+            "  irisbot:   Linux 6.8 host with 4vCPU and 16GB RAM. ",
+            "Hindsight port is 8888.",
+            "Hindsight: port=8888",
+        ]
+        mem_file.write_text("".join(f"{e}\n§\n" for e in entries), encoding="utf-8")
+
+        with patch.object(memory_offload, "MEMORY_FILE", mem_file), \
+             patch.object(memory_offload, "LOCK_FILE", mem_file.with_suffix(".lock")), \
+             patch.object(memory_offload, "BACKUP_DIR", tmp_path / ".backups"), \
+             patch.object(memory_offload, "CAPACITY_MAX", 140), \
+             patch.object(memory_offload, "hindsight_health_check", return_value=True), \
+             patch.object(memory_offload, "hindsight_retain") as mock_retain:
+            memory_offload._do_offload()
+            mock_retain.assert_not_called()
+
+        remaining = memory_heuristics.parse_l1_entries(mem_file.read_text(encoding="utf-8"))
+        assert len(remaining) == 2
+        assert any("IrisBot:" in e for e in remaining)
+        assert any("8888" in e for e in remaining)
+
+    def test_l1_self_supersession_offloads_older_entry_transactionally(self, tmp_path):
+        """Superseded state entry in L1 is retained to L2 before removal."""
+        mem_file = tmp_path / "MEMORY.md"
+        entries = [
+            "2026-07-01: Hindsight provider is direct.",
+            "2026-08-01: Hindsight switched from direct to OpenRouter.",
+            "IrisBot: Linux 6.8 host",
+        ]
+        mem_file.write_text("".join(f"{e}\n§\n" for e in entries), encoding="utf-8")
+        retained = []
+
+        with patch.object(memory_offload, "MEMORY_FILE", mem_file), \
+             patch.object(memory_offload, "LOCK_FILE", mem_file.with_suffix(".lock")), \
+             patch.object(memory_offload, "BACKUP_DIR", tmp_path / ".backups"), \
+             patch.object(memory_offload, "CAPACITY_MAX", 120), \
+             patch.object(memory_offload, "hindsight_health_check", return_value=True), \
+             patch.object(memory_offload, "hindsight_recall_check", return_value=False), \
+             patch.object(memory_offload, "hindsight_retain",
+                          side_effect=lambda c, t: retained.append(c) or True):
+            memory_offload._do_offload()
+
+        written = mem_file.read_text(encoding="utf-8")
+        assert "2026-07-01: Hindsight provider is direct." not in written
+        assert "2026-08-01: Hindsight switched from direct to OpenRouter." in written
+        assert any("provider is direct" in r for r in retained)
+
+    def test_pointer_compaction_resolves_all_hard_kept_full_l1(self, tmp_path, capsys):
+        """When all entries are hard-kept essential, verbose entries compact to L2 pointers."""
+        mem_file = tmp_path / "MEMORY.md"
+        verbose_hindsight = (
+            "Hindsight: localhost:8888, bank main. Runs gpt-oss-120b via Cerebras for extraction, "
+            "switched from direct API on 2026-08-01 after rate-limit issues. Knowledge Pages enabled "
+            "on v0.9.1; consolidate daily with automatic smoke tests and contradiction scanning."
+        )
+        short_host = "IrisBot: Linux 6.8 host"
+        quarantined = "Vision: " + "x" * 160 + " api_key=example_value_never_leave_l1"
+        mem_file.write_text(
+            f"{verbose_hindsight}\n§\n{short_host}\n§\n{quarantined}\n§\n",
+            encoding="utf-8",
+        )
+        retained = []
+
+        with patch.object(memory_offload, "MEMORY_FILE", mem_file), \
+             patch.object(memory_offload, "LOCK_FILE", mem_file.with_suffix(".lock")), \
+             patch.object(memory_offload, "BACKUP_DIR", tmp_path / ".backups"), \
+             patch.object(memory_offload, "CAPACITY_MAX", 500), \
+             patch.object(memory_offload, "hindsight_health_check", return_value=True), \
+             patch.object(memory_offload, "hindsight_recall_check", return_value=False), \
+             patch.object(memory_offload, "hindsight_retain",
+                          side_effect=lambda c, t: retained.append(c) or True):
+            memory_offload._do_offload()
+
+        out = capsys.readouterr().out
+        assert "Hard-kept L1 entries use" in out
+        assert "L1_POINTER_COMPACTION" in out
+
+        # Full verbose entry retained to L2; quarantined secret NEVER retained!
+        assert verbose_hindsight in retained
+        assert not any("api_key=" in r for r in retained)
+
+        remaining = memory_heuristics.parse_l1_entries(mem_file.read_text(encoding="utf-8"))
+        assert len(remaining) == 3
+        compacted_hs = [e for e in remaining if e.startswith("Hindsight: localhost:8888")][0]
+        assert compacted_hs.endswith("(details in L2)")
+        assert len(compacted_hs) < len(verbose_hindsight)
+        assert memory_heuristics._extract_protected_values(verbose_hindsight).issubset(
+            memory_heuristics._extract_protected_values(compacted_hs)
+        )
+        # Secret stayed intact locally
+        assert quarantined in remaining
+
+    def test_pointer_compaction_keeps_full_entry_on_l2_retain_failure(self, tmp_path):
+        """Safety invariant #1: if L2 retain fails during compaction, keep full L1 entry."""
+        mem_file = tmp_path / "MEMORY.md"
+        verbose = (
+            "Hindsight: localhost:8888, bank main. Runs gpt-oss-120b via Cerebras for extraction, "
+            "switched from direct API on 2026-08-01 after rate-limit issues. Knowledge Pages enabled "
+            "on v0.9.1; consolidate daily with automatic smoke tests and contradiction scanning."
+        )
+        mem_file.write_text(f"{verbose}\n§\n", encoding="utf-8")
+
+        with patch.object(memory_offload, "MEMORY_FILE", mem_file), \
+             patch.object(memory_offload, "LOCK_FILE", mem_file.with_suffix(".lock")), \
+             patch.object(memory_offload, "BACKUP_DIR", tmp_path / ".backups"), \
+             patch.object(memory_offload, "CAPACITY_MAX", 200), \
+             patch.object(memory_offload, "hindsight_health_check", return_value=True), \
+             patch.object(memory_offload, "hindsight_recall_check", return_value=False), \
+             patch.object(memory_offload, "hindsight_retain", return_value=False), \
+             patch.object(memory_offload, "sys") as mock_sys:
+            mock_sys.exit = lambda code=0: None
+            memory_offload._do_offload()
+
+        assert verbose in mem_file.read_text(encoding="utf-8")
+
+    def test_prune_user_md_compacts_verbose_durable_preferences(self, tmp_path):
+        """USER.md full of verbose durable preferences compacts to L2 pointers safely."""
+        user_file = tmp_path / "USER.md"
+        verbose_pref = (
+            "David prefers concise responses with three-line summaries in GitHub markdown format, "
+            "explicit clickable file links, deterministic test verification before claiming done, "
+            "and direct technical explanations without filler or unnecessary hedging in every reply."
+        )
+        pinned_pref = "[pin] " + "Never fabricate data or unverified metrics when answering questions. " * 4
+        user_file.write_text(f"{verbose_pref}\n§\n{pinned_pref}\n§\n", encoding="utf-8")
+        issue = daily_memory_optimization.Issue(
+            code="L1_USER_NEAR_CAPACITY", severity="warning", message="USER.md near cap"
+        )
+        retained = []
+        with patch.object(daily_memory_optimization, "ALLOW_DESTRUCTIVE", True), \
+             patch.object(daily_memory_optimization, "USER_FILE", user_file), \
+             patch.object(daily_memory_optimization, "USER_CAP", 500), \
+             patch.object(daily_memory_optimization.memory_offload, "hindsight_recall_check",
+                          return_value=False), \
+             patch.object(daily_memory_optimization.memory_offload, "hindsight_retain",
+                          side_effect=lambda c, t: retained.append(c) or True):
+            resolved, unresolved = daily_memory_optimization.try_resolve_issues_with_rules([issue])
+
+        assert len(resolved) == 1 and len(unresolved) == 0
+        assert "compacted 1 to L2 pointers" in resolved[0]
+        assert retained == [verbose_pref]
+        remaining = memory_heuristics.parse_l1_entries(user_file.read_text(encoding="utf-8"))
+        assert any(e.endswith("(details in L2)") for e in remaining)
+        assert pinned_pref.strip() in remaining  # active pin untouched

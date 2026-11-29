@@ -82,10 +82,12 @@ Non-essential entries (offloaded to Hindsight, rule-based):
   - Completed tasks, expired incidents, maintenance reports
 """
 
+import hashlib
 import json
 import os
 import sys
 import tempfile
+import time
 import urllib.request
 from pathlib import Path
 from typing import IO
@@ -107,6 +109,15 @@ OFFLOAD_THRESHOLD = float(os.environ.get("OFFLOAD_THRESHOLD", "0.75"))  # 75%
 # Post-offload target usage (v3.7): the least-essential fallback offloads
 # until usage <= this fraction of capacity. Defaults to the threshold.
 OFFLOAD_TARGET = float(os.environ.get("OFFLOAD_TARGET", str(OFFLOAD_THRESHOLD)))
+# Critical pressure threshold: when usage remains above this even after normal
+# offload + soft-essential fallback, Jev-vetoed entries become eligible for
+# fallback eviction so L1 cannot deadlock.
+CRITICAL_PRESSURE_THRESHOLD = float(os.environ.get("OFFLOAD_CRITICAL_THRESHOLD", "0.90"))
+# Warn when hard-kept + quarantined entries alone exceed this share of capacity.
+HARD_KEEP_WARN_RATIO = float(os.environ.get("HARD_KEEP_WARN_RATIO", "0.60"))
+# L1→L2 pointer compaction bounds (when all remaining entries are hard-kept).
+COMPACT_MIN_CHARS = int(os.environ.get("COMPACT_MIN_CHARS", str(memory_heuristics.COMPACT_MIN_CHARS)))
+COMPACT_TARGET_CHARS = int(os.environ.get("COMPACT_TARGET_CHARS", str(memory_heuristics.COMPACT_TARGET_CHARS)))
 # Rules whose verdicts the least-essential fallback NEVER overrides (v3.7).
 # Entries matched by these stay in L1 unconditionally.
 HARD_KEEP_RULES = {"RULE_ESSENTIAL_PREFIX", "RULE_EXPLICIT_PIN"}
@@ -154,16 +165,22 @@ class FileLock:
         if not _HAS_FCNTL:
             return self
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = open(self.lock_path, "w")
+        fd = open(self.lock_path, "a", encoding="utf-8")
+        try:
+            fcntl.flock(fd.fileno(), fcntl.LOCK_EX)
+        except Exception:
+            fd.close()
+            raise
         self._fd = fd
-        fcntl.flock(fd.fileno(), fcntl.LOCK_EX)
         return self
 
     def __exit__(self, *args):
         if self._fd is not None:
-            fcntl.flock(self._fd.fileno(), fcntl.LOCK_UN)
-            self._fd.close()
-            self._fd = None
+            try:
+                fcntl.flock(self._fd.fileno(), fcntl.LOCK_UN)
+            finally:
+                self._fd.close()
+                self._fd = None
 
 
 # === Atomic write + backup ===
@@ -171,7 +188,6 @@ class FileLock:
 def _make_backup(src: Path) -> Path | None:
     """Create a timestamped backup of src. Returns backup path or None on failure."""
     try:
-        import time
         BACKUP_DIR.mkdir(parents=True, exist_ok=True)
         ts = time.strftime("%Y%m%d_%H%M%S")
         backup = BACKUP_DIR / f"{src.stem}_{ts}{src.suffix}"
@@ -224,10 +240,7 @@ def read_memory_file():
 
 def get_memory_usage():
     """Read decoded character count from MEMORY.md (not byte count)."""
-    if not MEMORY_FILE.exists():
-        return 0, CAPACITY_MAX
-    content = MEMORY_FILE.read_text(encoding="utf-8")
-    entries = memory_heuristics.parse_l1_entries(content)
+    entries = read_memory_file()
     total_chars = sum(len(e) for e in entries)
     return total_chars, CAPACITY_MAX
 
@@ -248,16 +261,16 @@ def _stable_document_id(content: str) -> str:
     create duplicates even if the dedup-check misses them.
     """
     normalized = " ".join(content.split()).strip().lower()
-    return f"l1-offload:{__import__('hashlib').sha256(normalized.encode()).hexdigest()[:16]}"
+    return f"l1-offload:{hashlib.sha256(normalized.encode('utf-8')).hexdigest()[:16]}"
 
 
 def hindsight_health_check():
     """Check if Hindsight is healthy before offloading."""
     try:
         req = urllib.request.Request(f"{HINDSIGHT_URL}/health")
-        with urllib.request.urlopen(req, timeout=120) as resp:  # nosec B310
+        with urllib.request.urlopen(req, timeout=15) as resp:  # nosec B310
             data = json.loads(resp.read())
-            return data.get("status") == "healthy"
+            return isinstance(data, dict) and data.get("status") == "healthy"
     except Exception:
         return False
 
@@ -295,9 +308,7 @@ def hindsight_retain(content, tags=None):
     The document_id makes retains idempotent (re-offloading the same content
     won't create duplicates).
     """
-    import hashlib
-    normalized = " ".join(content.split()).strip().lower()
-    document_id = f"l1-offload:{hashlib.sha256(normalized.encode()).hexdigest()[:16]}"
+    document_id = _stable_document_id(content)
     body = {
         "items": [{
             "content": content,
@@ -334,27 +345,96 @@ def rewrite_memory_file(entries_to_keep):
     atomic_write_text(MEMORY_FILE, content)
 
 
-def classify_entries(entries):
-    """Classify entries as essential or offloadable (rules + LLM judge, v3.2).
+def _dedup_l1_entries(entries: list[str], dry_run: bool = False) -> tuple[list[str], list[str]]:
+    """Tier 1 L1 optimization: deduplicate and supersede stale entries inside MEMORY.md.
 
-    Stage 1 — hard gate (memory_heuristics.classify_importance()):
-    deterministic weighted rules with hard keep/offload overrides.
-    Quarantined (secret-like) entries are kept locally and never
-    auto-offloaded.
+    Runs deterministic exact/strong semantic dedup (no L2 retain needed because
+    the canonical copy stays in L1) and high-confidence recency_wins
+    contradiction supersession (retains superseded older entry to L2 before
+    removing it from L1 — transactional safety).
 
-    Stage 2 — scoped LLM judge (llm_judge.judge_offload_candidates()):
-    a Gemini 2.5 Flash Lite judge reviews the rule-offloadable entries and
-    confirms which are genuinely low-value (safe to move to L2). The judge
-    can only VETO an offload — it never unlocks one the rules kept. Any
-    judge failure falls back to the full rule-based offload set.
+    Returns (remaining_entries, removed_entries).
     """
-    essential_idx, offloadable_idx = memory_heuristics.classify_importance(entries)
-    essential = [entries[i] for i in essential_idx if 0 <= i < len(entries)]
+    if len(entries) < 2:
+        return list(entries), []
+
+    drop_indices: set[int] = set()
+    removed: list[str] = []
+
+    # 1. Exact normalized and structured-claim duplicates within L1 itself.
+    #    Lexical-only matches are deliberately excluded here because L1 self-dedup
+    #    drops without L2 retain and single-char identifiers (e.g. "1" vs "2") are
+    #    stripped from significant_tokens.
+    for group in memory_heuristics.semantic_dedup(entries):
+        if group.get("rule") not in ("DEDUP_EXACT_NORMALIZED", "DEDUP_STRUCTURED_CLAIM"):
+            continue
+        for dup_idx in group.get("duplicates", ()):
+            if 0 <= dup_idx < len(entries) and dup_idx not in drop_indices:
+                drop_indices.add(dup_idx)
+                dup_entry = entries[dup_idx]
+                removed.append(dup_entry)
+                if not dry_run:
+                    memory_heuristics.audit_log(
+                        operation="l1_dedup",
+                        memory_id=_stable_document_id(dup_entry),
+                        rule="L1_SELF_DEDUP",
+                        confidence=str(group.get("confidence", "high")),
+                        reason=f"duplicate of L1 canonical entry ({group.get('rule', '')})",
+                    )
+                print(f"L1 DEDUP: removed duplicate L1 entry ({group.get('rule', '')})")
+                print(f"  Entry: {dup_entry[:80]}")
+
+    survivors = [(i, entries[i]) for i in range(len(entries)) if i not in drop_indices]
+    survivor_texts = [text for _, text in survivors]
+
+    # 2. High-confidence state-change supersessions within L1 (transactional: retain older to L2 first).
+    superseded_pos: set[int] = set()
+    for conflict in memory_heuristics.detect_contradictions(survivor_texts):
+        if conflict.get("resolution") != "recency_wins" or conflict.get("confidence") != "high":
+            continue
+        older_pos = conflict.get("older_index")
+        if older_pos is None or not (0 <= older_pos < len(survivor_texts)) or older_pos in superseded_pos:
+            continue
+        older_entry = survivor_texts[older_pos]
+        # Never auto-retain secrets to L2.
+        if memory_heuristics.SECRET_RE.search(older_entry):
+            continue
+        if _offload_entry(older_entry, get_tags(older_entry), dry_run=dry_run):
+            superseded_pos.add(older_pos)
+            removed.append(older_entry)
+            if not dry_run:
+                memory_heuristics.audit_log(
+                    operation="l1_supersede",
+                    memory_id=_stable_document_id(older_entry),
+                    rule="L1_SELF_SUPERSESSION",
+                    confidence="high",
+                    reason=str(conflict.get("reason", "superseded by newer L1 entry")),
+                )
+            print("L1 SUPERSEDE: offloaded superseded L1 entry to L2 (rule: L1_SELF_SUPERSESSION)")
+            print(f"  Entry: {older_entry[:80]}")
+
+    remaining = [text for pos, text in enumerate(survivor_texts) if pos not in superseded_pos]
+    return remaining, removed
+
+
+def _classify_with_vetoes(entries, decisions=None):
+    """Classify entries and return (essential, offloadable, vetoed_idx_set)."""
+    if decisions is not None:
+        essential_idx = [d.index for d in decisions if d.disposition != "offloadable"]
+        offloadable_idx = [d.index for d in decisions if d.disposition == "offloadable"]
+    else:
+        essential_idx, offloadable_idx = memory_heuristics.classify_importance(entries)
 
     # Judge confirmation on the rule-offloadable set (fail-safe).
     candidates = [(i, entries[i]) for i in offloadable_idx if 0 <= i < len(entries)]
     confirmed_idx, vetoed_idx, status = llm_judge.judge_offload_candidates(candidates)
     offloadable = [entries[i] for i in confirmed_idx if 0 <= i < len(entries)]
+
+    # Preserve judge-vetoed entries in `essential` (in original file order)
+    # so transactional rewrite never drops a vetoed entry from L1.
+    vetoed_set = {i for i in vetoed_idx if 0 <= i < len(entries)}
+    keep_idx_set = {i for i in essential_idx if 0 <= i < len(entries)} | vetoed_set
+    essential = [entries[i] for i in range(len(entries)) if i in keep_idx_set]
 
     if vetoed_idx:
         judge_kept = [entries[i] for i in vetoed_idx if 0 <= i < len(entries)]
@@ -367,10 +447,30 @@ def classify_entries(entries):
     elif status in ("fallback", "disabled", "skipped"):
         # Silent: judge is an enhancement, not a dependency.
         pass
+    return essential, offloadable, vetoed_set
+
+
+def classify_entries(entries, decisions=None):
+    """Classify entries as essential or offloadable (rules + Jev judge, v3.6).
+
+    Stage 1 — hard gate (memory_heuristics.classify_importance_detailed()):
+    deterministic weighted rules with hard keep/offload overrides.
+    Quarantined (secret-like) entries are kept locally and never
+    auto-offloaded.
+
+    Stage 2 — scoped Jev judge (llm_judge.judge_offload_candidates()):
+    TypeSafe System One (jev-1.13.0) reviews the rule-offloadable entries
+    and confirms which are genuinely low-value (safe to move to L2). The
+    judge can only VETO an offload (keep in L1) — it never unlocks one the
+    rules kept. Vetoed entries are preserved in `essential` so they remain
+    in L1 when MEMORY.md is rewritten. Any judge failure falls back to the
+    full rule-based offload set.
+    """
+    essential, offloadable, _vetoed = _classify_with_vetoes(entries, decisions=decisions)
     return essential, offloadable
 
 
-def least_essential_candidates(entries):
+def least_essential_candidates(entries, decisions=None):
     """Rank 'soft' essential entries for the fallback offload (v3.7).
 
     Soft essentials are entries classified essential WITHOUT a hard-keep
@@ -382,10 +482,11 @@ def least_essential_candidates(entries):
     Ranking: lowest score first (least essential), then longest entry
     first (frees the most capacity per offload).
     """
-    try:
-        decisions = memory_heuristics.classify_importance_detailed(entries)
-    except Exception:
-        return []
+    if decisions is None:
+        try:
+            decisions = memory_heuristics.classify_importance_detailed(entries)
+        except Exception:
+            return []
     soft = []
     for d in decisions:
         if d.disposition != "essential":
@@ -397,7 +498,9 @@ def least_essential_candidates(entries):
     return [(i, entries[i]) for _, _, i in soft]
 
 
-def _least_essential_fallback(entries, entries_to_keep, safe_to_remove, capacity, dry_run):
+def _least_essential_fallback(
+    entries, entries_to_keep, safe_to_remove, capacity, dry_run, decisions=None
+):
     """Offload least-essential soft entries until usage <= OFFLOAD_TARGET (v3.7).
 
     Runs only when the file is still over OFFLOAD_THRESHOLD after the
@@ -406,22 +509,33 @@ def _least_essential_fallback(entries, entries_to_keep, safe_to_remove, capacity
     from L1 only after confirmed L2 presence or a successful retain; a
     failed retain leaves the entry in entries_to_keep untouched.
     """
-    moved = []
-    def kept_usage_pct():
-        return sum(len(e) for e in entries_to_keep) / capacity
+    moved: list[str] = []
+    if capacity <= 0:
+        return moved
+
+    def kept_usage_pct() -> float:
+        return float(sum(len(e) for e in entries_to_keep) / capacity)
 
     if kept_usage_pct() <= OFFLOAD_TARGET:
         return moved
 
-    for _, entry in least_essential_candidates(entries):
+    for _, entry in least_essential_candidates(entries, decisions=decisions):
         if kept_usage_pct() <= OFFLOAD_TARGET:
             break
         if entry not in entries_to_keep:
             continue
-        if _offload_entry(entry, get_tags(entry)):
+        if _offload_entry(entry, get_tags(entry), dry_run=dry_run):
             entries_to_keep.remove(entry)
             safe_to_remove.append(entry)
             moved.append(entry)
+            if not dry_run:
+                memory_heuristics.audit_log(
+                    operation="offload",
+                    memory_id=_stable_document_id(entry),
+                    rule="LEAST_ESSENTIAL_FALLBACK",
+                    confidence="high",
+                    reason="L1 over threshold; soft essential moved to L2",
+                )
             print(
                 "FALLBACK: offloaded least-essential entry to L2 "
                 "(rule: LEAST_ESSENTIAL_FALLBACK)"
@@ -442,6 +556,151 @@ def _least_essential_fallback(entries, entries_to_keep, safe_to_remove, capacity
     return moved
 
 
+def _vetoed_fallback(
+    entries, entries_to_keep, safe_to_remove, vetoed_indices, capacity, dry_run
+):
+    """Critical-pressure fallback for Jev-vetoed entries (usage > CRITICAL_PRESSURE_THRESHOLD).
+
+    Jev vetoes protect borderline offloadable entries under normal pressure
+    (75%-90%). If L1 remains above CRITICAL_PRESSURE_THRESHOLD even after normal
+    offloads and soft-essential fallback, evict Jev-vetoed entries longest-first
+    (transactional L2 retain) to prevent L1 deadlock.
+    """
+    moved: list[str] = []
+    if capacity <= 0 or not vetoed_indices:
+        return moved
+
+    def kept_usage_pct() -> float:
+        return float(sum(len(e) for e in entries_to_keep) / capacity)
+
+    if kept_usage_pct() <= CRITICAL_PRESSURE_THRESHOLD:
+        return moved
+
+    ranked = sorted(
+        (entries[i] for i in vetoed_indices if 0 <= i < len(entries)),
+        key=len,
+        reverse=True,
+    )
+    for entry in ranked:
+        if kept_usage_pct() <= OFFLOAD_TARGET:
+            break
+        if entry not in entries_to_keep:
+            continue
+        if _offload_entry(entry, get_tags(entry), dry_run=dry_run):
+            entries_to_keep.remove(entry)
+            safe_to_remove.append(entry)
+            moved.append(entry)
+            if not dry_run:
+                memory_heuristics.audit_log(
+                    operation="offload",
+                    memory_id=_stable_document_id(entry),
+                    rule="CRITICAL_VETO_FALLBACK",
+                    confidence="high",
+                    reason="L1 above critical pressure; Jev-vetoed entry moved to L2",
+                )
+            print(
+                "FALLBACK (CRITICAL): offloaded Jev-vetoed entry to L2 "
+                "(rule: CRITICAL_VETO_FALLBACK)"
+            )
+            print(f"  Entry: {entry[:80]}")
+            if dry_run:
+                print("  (DRY RUN — MEMORY.md not rewritten)")
+        else:
+            print("FALLBACK (CRITICAL): L2 retain failed — keeping entry in L1")
+            print(f"  Entry: {entry[:80]}")
+    return moved
+
+
+def _compact_hard_kept_entries(entries_to_keep, capacity, dry_run, decisions=None, entries=None):
+    """Tier 3 L1 optimization: split verbose hard-kept entries into L2 + compact L1 pointer.
+
+    Runs only when usage is STILL over OFFLOAD_TARGET after normal offload,
+    soft-essential fallback, and critical veto fallback. Never touches
+    quarantined (secret-like) entries. For each long entry (longest first):
+      1. Build a deterministic protected-value-preserving stub via
+         memory_heuristics.compact_l1_entry().
+      2. Transactionally retain the full original entry to L2 Hindsight.
+      3. Replace the L1 entry in-place with the compact pointer stub.
+    Stops as soon as usage <= OFFLOAD_TARGET.
+
+    Returns list of (original, stub) pairs compacted.
+    """
+    compacted: list[tuple[str, str]] = []
+    if capacity <= 0:
+        return compacted
+
+    def kept_usage_pct() -> float:
+        return float(sum(len(e) for e in entries_to_keep) / capacity)
+
+    if kept_usage_pct() <= OFFLOAD_TARGET:
+        return compacted
+
+    quarantined_texts: set[str] = set()
+    if decisions is not None and entries is not None:
+        for d in decisions:
+            if d.disposition == "quarantined" and 0 <= d.index < len(entries):
+                quarantined_texts.add(entries[d.index])
+
+    # Iterate longest entries first so fewest entries need compaction.
+    candidate_positions = sorted(
+        range(len(entries_to_keep)),
+        key=lambda idx: len(entries_to_keep[idx]),
+        reverse=True,
+    )
+    for pos in candidate_positions:
+        if kept_usage_pct() <= OFFLOAD_TARGET:
+            break
+        entry = entries_to_keep[pos]
+        if entry in quarantined_texts or memory_heuristics.SECRET_RE.search(entry):
+            continue
+        stub = memory_heuristics.compact_l1_entry(
+            entry, max_chars=COMPACT_TARGET_CHARS, min_chars=COMPACT_MIN_CHARS
+        )
+        if stub is None:
+            continue
+        if _offload_entry(entry, get_tags(entry), dry_run=dry_run):
+            entries_to_keep[pos] = stub
+            compacted.append((entry, stub))
+            if not dry_run:
+                memory_heuristics.audit_log(
+                    operation="compact",
+                    memory_id=_stable_document_id(entry),
+                    rule="L1_POINTER_COMPACTION",
+                    confidence="high",
+                    reason=f"retained full entry to L2; compacted L1 {len(entry)}->{len(stub)} chars",
+                )
+            print(
+                f"COMPACT: retained full entry to L2 and compacted L1 "
+                f"({len(entry)}→{len(stub)} chars, rule: L1_POINTER_COMPACTION)"
+            )
+            print(f"  Stub: {stub[:80]}")
+            if dry_run:
+                print("  (DRY RUN — MEMORY.md not rewritten)")
+        else:
+            print("COMPACT: L2 retain failed — keeping full entry in L1")
+            print(f"  Entry: {entry[:80]}")
+    return compacted
+
+
+def _warn_hard_keep_budget(entries, decisions, capacity):
+    """Emit a proactive warning when hard-kept entries alone exceed HARD_KEEP_WARN_RATIO."""
+    if capacity <= 0:
+        return
+    hard_chars = 0
+    for d in decisions:
+        if not (0 <= d.index < len(entries)):
+            continue
+        if d.disposition == "quarantined" or any(r in HARD_KEEP_RULES for r in (d.matched_rules or ())):
+            hard_chars += len(entries[d.index])
+    ratio = hard_chars / capacity
+    if ratio > HARD_KEEP_WARN_RATIO:
+        print(
+            f"WARN: Hard-kept L1 entries use {hard_chars}/{capacity} chars "
+            f"({ratio:.0%} > {HARD_KEEP_WARN_RATIO:.0%} budget) — consider tightening "
+            f"essential_prefixes or using [pin:YYYY-MM] TTLs."
+        )
+
+
 def main():
     """Offload non-essential memory entries to Hindsight.
 
@@ -457,40 +716,38 @@ def main():
         _do_offload()
 
 
-def _offload_entry(entry, tags):
+def _offload_entry(entry, tags, dry_run=False):
     """Offload a single entry to Hindsight. Returns True if safely offloaded.
 
     True means: already present in L2 (verified by rule-based duplicate
     check) OR successfully retained now. False means the entry MUST stay
-    in L1.
+    in L1. In dry-run mode, never mutates L2 (skips retain).
     """
     try:
         # Dedup check — skip retain if already in Hindsight (rule-based,
         # exact/strong confidence only)
         if hindsight_recall_check(entry):
             return True  # Already in L2 — safe to remove from L1
+        if dry_run:
+            return True  # Dry-run: report proposed offload without mutating L2
         return hindsight_retain(entry, tags)
     except Exception:
         return False
 
 
 def _do_offload():
-    """Offload non-essential memory entries to Hindsight (transactional, v3.0).
+    """Offload non-essential memory entries to Hindsight (transactional, v3.0+).
 
-    Required behavior (v3.0 spec section 12):
+    Escalation ladder when usage > OFFLOAD_THRESHOLD:
+      3b. L1 self-dedup & high-confidence supersession (zero information loss)
+      5a. Normal transactional offload of rule-offloadable entries (Jev gate)
+      5b. Least-essential soft fallback (weighted/Jev essentials)
+      5c. Critical-pressure Jev-veto fallback (only if still > 90%)
+      5d. Protected-value-safe L1→L2 pointer compaction (only if still > target)
 
-        entries_to_keep = list(essential)
-        for entry in offloadable:
-            if already_in_hindsight(entry):
-                mark_safe_to_remove(entry)
-            elif hindsight_retain(entry):
-                mark_safe_to_remove(entry)
-            else:
-                entries_to_keep.append(entry)
-
-    Only successfully retained or already-present entries may be removed.
-    The replacement file is written atomically (MEMORY.md.tmp + fsync +
-    os.replace); the old file is preserved if any write operation fails.
+    Only successfully retained or already-present entries may be removed or
+    compacted. The replacement file is written atomically (MEMORY.md.tmp +
+    fsync + os.replace); the old file is preserved if any write fails.
     """
     dry_run = memory_heuristics.is_dry_run()
 
@@ -499,33 +756,58 @@ def _do_offload():
         print("WARN: Hindsight not healthy — skipping offload cycle.")
         sys.exit(0)  # Silent exit, no alert needed
 
-    # 2. Read local memory
+    # 2. Read local memory (single read + parse for both entries and usage)
     entries = read_memory_file()
     if not entries:
         sys.exit(0)  # Nothing to do
 
     # 3. Check capacity (decoded chars, not bytes)
-    used, capacity = get_memory_usage()
+    capacity = CAPACITY_MAX
+    if capacity <= 0:
+        sys.exit(0)
+    used = sum(len(e) for e in entries)
     usage_pct = used / capacity
     if usage_pct <= OFFLOAD_THRESHOLD:
         sys.exit(0)  # Under threshold, nothing to do
 
-    # 4. Classify entries (rule-based)
-    essential, offloadable = classify_entries(entries)
+    # 3b. Tier 1: L1 self-dedup & supersession before classifying/offloading.
+    entries, l1_deduped = _dedup_l1_entries(entries, dry_run=dry_run)
+    used_after_dedup = sum(len(e) for e in entries)
+    if l1_deduped and (used_after_dedup / capacity) <= OFFLOAD_THRESHOLD:
+        if not dry_run:
+            rewrite_memory_file(entries)
+        _report_offload_results(
+            l1_deduped, [], entries, entries, capacity, dry_run, compacted=[]
+        )
+        return
 
-    # 5. Transactional offload: track per-entry safety
+    # 4. Classify entries ONCE (reused by least-essential fallback to avoid a
+    #    duplicate Jev importance call and ensure verdict consistency).
+    decisions = memory_heuristics.classify_importance_detailed(entries)
+    _warn_hard_keep_budget(entries, decisions, capacity)
+    essential, offloadable, vetoed_indices = _classify_with_vetoes(entries, decisions=decisions)
+
+    # 5a. Transactional offload: track per-entry safety
     entries_to_keep = list(essential)
     safe_to_remove = []
     failed = []
 
     for entry in offloadable:
         tags = get_tags(entry)
-        if _offload_entry(entry, tags):
+        if _offload_entry(entry, tags, dry_run=dry_run):
             safe_to_remove.append(entry)
             if dry_run:
                 print("DRY RUN: would remove entry from L1 (already present or retained in L2)")
                 print("  Rule: OFFLOAD_SAFE_TO_REMOVE")
                 print(f"  Entry: {entry[:80]}")
+            else:
+                memory_heuristics.audit_log(
+                    operation="offload",
+                    memory_id=_stable_document_id(entry),
+                    rule="OFFLOAD_SAFE_TO_REMOVE",
+                    confidence="high",
+                    reason="offloadable entry retained or present in L2",
+                )
         else:
             failed.append(entry)
             entries_to_keep.append(entry)  # never lose data
@@ -534,40 +816,63 @@ def _do_offload():
                 print("  Rule: OFFLOAD_RETAIN_FAILED")
                 print(f"  Entry: {entry[:80]}")
 
-    # 5b. Least-essential fallback (v3.7): if still over threshold (either
-    #     nothing was rule-offloadable, or the offloadable set wasn't enough),
-    #     move the least-essential SOFT essential entries to L2 until usage
-    #     <= OFFLOAD_TARGET. Hard-kept entries (essential prefixes, [pin],
-    #     quarantine) are never touched.
-    _least_essential_fallback(entries, entries_to_keep, safe_to_remove, capacity, dry_run)
+    # 5b. Least-essential fallback (v3.7): move SOFT essential entries to L2
+    #     until usage <= OFFLOAD_TARGET.
+    _least_essential_fallback(
+        entries, entries_to_keep, safe_to_remove, capacity, dry_run, decisions=decisions
+    )
 
-    if not safe_to_remove:
-        # Over threshold but nothing could be safely moved
-        print(f"WARN: Memory at {usage_pct:.0%}; no offloadable or soft-essential entries could be moved.")
+    # 5c. Critical-pressure fallback: if still > CRITICAL_PRESSURE_THRESHOLD,
+    #     evict Jev-vetoed entries so L1 cannot deadlock.
+    _vetoed_fallback(
+        entries, entries_to_keep, safe_to_remove, vetoed_indices, capacity, dry_run
+    )
+
+    # 5d. Pointer compaction: if still > OFFLOAD_TARGET (all remaining entries
+    #     are hard-kept), retain verbose entries to L2 and replace with
+    #     protected-value-safe L1 pointer stubs.
+    compacted = _compact_hard_kept_entries(
+        entries_to_keep, capacity, dry_run, decisions=decisions, entries=entries
+    )
+
+    total_removed = l1_deduped + safe_to_remove
+    if not (total_removed or compacted):
+        # Over threshold but nothing could be safely moved or compacted
+        print(
+            f"WARN: Memory at {usage_pct:.0%}; no offloadable, soft-essential, "
+            f"or compactable entries could be freed."
+        )
         sys.exit(0)
 
     # 6. Rewrite local memory: essential + FAILED entries (never lose data)
     #    Dry-run never rewrites MEMORY.md.
-    if safe_to_remove and not dry_run:
+    if (total_removed or compacted) and not dry_run:
         rewrite_memory_file(entries_to_keep)
 
     # 7. Report (only if something happened)
-    _report_offload_results(safe_to_remove, failed, essential, entries_to_keep, capacity, dry_run)
+    _report_offload_results(
+        total_removed, failed, essential, entries_to_keep, capacity, dry_run, compacted=compacted
+    )
 
 
-def _report_offload_results(safe_to_remove, failed, essential, kept, capacity, dry_run=False):
+def _report_offload_results(
+    safe_to_remove, failed, essential, kept, capacity, dry_run=False, compacted=None
+):
     """Print offload summary if anything happened."""
-    if not (safe_to_remove or failed):
+    compacted = compacted or []
+    if not (safe_to_remove or failed or compacted):
         return
     new_used = sum(len(e) for e in kept)
-    new_pct = new_used / capacity
+    new_pct = new_used / capacity if capacity > 0 else 0.0
+    kept_essential = max(0, len(kept) - len(failed))
     mode = "rule-based, DRY RUN" if dry_run else "rule-based"
+    compact_note = f", {len(compacted)} compacted to L2 pointers" if compacted else ""
     print(
         f"Memory offload ({mode}): "
-        f"{len(safe_to_remove)} entries moved to Hindsight, "
+        f"{len(safe_to_remove)} entries moved to Hindsight{compact_note}, "
         f"{len(failed)} failed (kept locally). "
         f"Local: {new_used}/{capacity} ({new_pct:.0%}). "
-        f"{len(essential)} essential + {len(failed)} failed entries kept."
+        f"{kept_essential} essential + {len(failed)} failed entries kept."
     )
 
 

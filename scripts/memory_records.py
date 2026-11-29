@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -38,6 +39,13 @@ AUDIT_LOG_FILE = HERMES_HOME / "scripts" / ".memory_audit_log.jsonl"
 AUDIT_MAX_ENTRIES = 500  # keep last N audit entries
 LIST_PAGE_SIZE = 200     # memories per /memories/list page
 MAX_SCAN_PER_RUN = 2000  # max memories to scan per daily run (time-bounded)
+MAX_BLOCK_SIZE = 50      # cap inverted-index block size to prevent O(n^2) blowup
+
+_ENTITY_WORD_RE = re.compile(r"\b[A-Z][a-z]+\b")
+_WHITESPACE_RE = re.compile(r"\s+")
+_CREDENTIAL_VALUE_RE = re.compile(
+    r"(?:password|secret|api_?key|token|credential)\s*[=:]\s*\S+"
+)
 
 
 @dataclass
@@ -138,15 +146,15 @@ def list_memories(
     approach that could miss memories outside the query's semantic
     neighborhood.
     """
-    params = [f"limit={limit}", f"offset={offset}"]
+    params: dict[str, str | int] = {"limit": limit, "offset": offset}
     if state:
-        params.append(f"state={state}")
+        params["state"] = state
     if fact_type:
-        params.append(f"type={fact_type}")
+        params["type"] = fact_type
     if tags:
-        params.append(f"tags={tags}")
+        params["tags"] = tags
 
-    url = f"{BASE}/v1/default/banks/{BANK}/memories/list?{'&'.join(params)}"
+    url = f"{BASE}/v1/default/banks/{BANK}/memories/list?{urllib.parse.urlencode(params)}"
     data = _http_get(url)
     total = data.get("total", 0)
     items = data.get("items", [])
@@ -159,7 +167,7 @@ def list_memories(
 def load_scan_cursor() -> dict:
     """Load the scan cursor from the previous run."""
     try:
-        return dict(json.loads(SCAN_CURSOR_FILE.read_text()))
+        return dict(json.loads(SCAN_CURSOR_FILE.read_text(encoding="utf-8")))
     except Exception:
         return {"offset": 0, "total_seen": 0, "last_run": ""}
 
@@ -197,6 +205,31 @@ def save_scan_cursor(cursor: dict) -> None:
     _atomic_write_json(cursor_file, cursor)
 
 
+def _fetch_paginated(
+    fact_type: str,
+    state: str,
+    limit: int,
+    offset: int,
+) -> list[MemoryRecord]:
+    """Fetch up to `limit` memories in LIST_PAGE_SIZE pages."""
+    fetched: list[MemoryRecord] = []
+    cur_offset = offset
+    remaining = limit
+    while remaining > 0:
+        page_limit = min(remaining, LIST_PAGE_SIZE)
+        page, _ = list_memories(
+            fact_type=fact_type, state=state, limit=page_limit, offset=cur_offset
+        )
+        if not page:
+            break
+        fetched.extend(page)
+        remaining -= len(page)
+        cur_offset += len(page)
+        if len(page) < page_limit:
+            break
+    return fetched
+
+
 def get_scan_batch(max_records: int = MAX_SCAN_PER_RUN) -> tuple[list[MemoryRecord], int, int]:
     """Get the next batch of memories to scan using the cursor.
 
@@ -213,35 +246,36 @@ def get_scan_batch(max_records: int = MAX_SCAN_PER_RUN) -> tuple[list[MemoryReco
     than skipping it.
     """
     cursor = load_scan_cursor()
-    offset = cursor.get("offset", 0)
+    offset = max(0, int(cursor.get("offset", 0)))
 
     # Get total count of valid source memories (world + experience)
-    _, total = list_memories(fact_type="world", state="valid", limit=1, offset=0)
+    _, total_world = list_memories(fact_type="world", state="valid", limit=1, offset=0)
     _, total_exp = list_memories(fact_type="experience", state="valid", limit=1, offset=0)
-    total_source = total + total_exp
+    total_source = total_world + total_exp
+    if total_source == 0 or max_records <= 0:
+        return [], total_source, 0
 
-    # Fetch world memories first, then experience
-    records = []
+    if offset >= total_source:
+        offset = 0
+
+    # Treat [world 0..total_world-1] + [experience 0..total_exp-1] as one
+    # unified virtual stream so experience memories paginate cleanly across runs.
+    records: list[MemoryRecord] = []
     remaining = max_records
 
-    # World memories
-    if remaining > 0:
-        world_records, _ = list_memories(
-            fact_type="world", state="valid", limit=remaining, offset=offset
-        )
+    if offset < total_world and remaining > 0:
+        world_records = _fetch_paginated("world", "valid", remaining, offset)
         records.extend(world_records)
         remaining -= len(world_records)
 
-    # Experience memories (always from offset 0 — separate list)
-    if remaining > 0:
-        exp_offset = max(0, cursor.get("experience_offset", 0))
-        exp_records, _ = list_memories(
-            fact_type="experience", state="valid", limit=remaining, offset=exp_offset
-        )
-        records.extend(exp_records)
+    if remaining > 0 and total_exp > 0:
+        exp_offset = max(0, offset - total_world)
+        if exp_offset < total_exp:
+            exp_records = _fetch_paginated("experience", "valid", remaining, exp_offset)
+            records.extend(exp_records)
 
     new_offset = offset + len(records)
-    if new_offset >= total_source:
+    if new_offset >= total_source or not records:
         new_offset = 0  # wrap around — start fresh next run
 
     return records, total_source, new_offset
@@ -268,8 +302,9 @@ def _extract_keywords(rec: MemoryRecord) -> set[str]:
     for tag in rec.tags:
         if not tag.startswith(("parent:", "session:")):
             keywords.add(tag.lower())
-    words = re.findall(r'\b[A-Z][a-z]+\b', rec.content)
-    keywords.update(w.lower() for w in words if len(w) > 3)
+    for w in _ENTITY_WORD_RE.findall(rec.content):
+        if len(w) > 3:
+            keywords.add(w.lower())
     return keywords
 
 
@@ -283,19 +318,29 @@ def _build_entity_blocks(records: list[MemoryRecord]) -> dict[str, list[int]]:
 
 
 def _content_similarity_candidates(records: list[MemoryRecord]) -> set[tuple[int, int]]:
-    """Generate candidates based on content keyword overlap > 40%."""
+    """Generate candidates based on content keyword overlap > 40% via inverted index."""
     candidates: set[tuple[int, int]] = set()
-    contents_normalized = [_normalize(rec.content) for rec in records]
-    word_sets = [set(c.split()) for c in contents_normalized]
-    for i in range(len(records)):
-        if not word_sets[i]:
+    word_sets = [set(_normalize(rec.content).split()) for rec in records]
+
+    # Build word -> record indices inverted index to avoid O(n^2) all-pairs scan.
+    by_word: dict[str, list[int]] = {}
+    for i, ws in enumerate(word_sets):
+        for w in ws:
+            by_word.setdefault(w, []).append(i)
+
+    shared_counts: dict[tuple[int, int], int] = {}
+    for indices in by_word.values():
+        if len(indices) < 2 or len(indices) > MAX_BLOCK_SIZE:
             continue
-        for j in range(i + 1, len(records)):
-            if not word_sets[j]:
-                continue
-            overlap = len(word_sets[i] & word_sets[j]) / max(len(word_sets[i]), 1)
-            if overlap > 0.4:
-                candidates.add((i, j))
+        for a in range(len(indices)):
+            ia = indices[a]
+            for b in range(a + 1, len(indices)):
+                pair = (ia, indices[b])
+                shared_counts[pair] = shared_counts.get(pair, 0) + 1
+
+    for (i, j), shared in shared_counts.items():
+        if shared / max(len(word_sets[i]), 1) > 0.4:
+            candidates.add((i, j))
     return candidates
 
 
@@ -316,14 +361,15 @@ def generate_candidate_pairs(records: list[MemoryRecord]) -> list[tuple[int, int
     """
     candidates: set[tuple[int, int]] = set()
 
-    # 1. Entity-based blocking
+    # 1. Entity-based blocking (skip pathological high-frequency blocks)
     entity_blocks = _build_entity_blocks(records)
     for indices in entity_blocks.values():
-        if len(indices) < 2:
+        if len(indices) < 2 or len(indices) > MAX_BLOCK_SIZE:
             continue
         for a in range(len(indices)):
+            ia = indices[a]
             for b in range(a + 1, len(indices)):
-                candidates.add((indices[a], indices[b]))
+                candidates.add((ia, indices[b]))
 
     # 2. Content similarity blocking (normalized keyword overlap > 40%)
     candidates |= _content_similarity_candidates(records)
@@ -337,7 +383,7 @@ def generate_candidate_pairs(records: list[MemoryRecord]) -> list[tuple[int, int
 
 def _normalize(text: str) -> str:
     """Normalize text for comparison."""
-    return re.sub(r"\s+", " ", text).strip().lower()
+    return _WHITESPACE_RE.sub(" ", text).strip().lower()
 
 
 # === Deterministic recency resolution ===
@@ -393,6 +439,7 @@ def append_audit_log(entry: AuditEntry) -> None:
         f.write(entry.to_jsonl() + "\n")
 
     # Rotate: keep only last AUDIT_MAX_ENTRIES
+    tmp: str | None = None
     try:
         lines = AUDIT_LOG_FILE.read_text(encoding="utf-8").strip().split("\n")
         if len(lines) > AUDIT_MAX_ENTRIES:
@@ -403,8 +450,13 @@ def append_audit_log(entry: AuditEntry) -> None:
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, str(AUDIT_LOG_FILE))
+            tmp = None
     except Exception:  # noqa: S110 - best-effort rotation, never block  # nosec B110
-        pass  # noqa: S110
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def read_audit_log(limit: int = 50, action: str | None = None) -> list[dict]:
@@ -432,21 +484,22 @@ def read_audit_log(limit: int = 50, action: str | None = None) -> list[dict]:
 # Patterns for common PII
 _PII_PATTERNS = [
     # Email
-    (re.compile(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b'), '[EMAIL]'),
+    (re.compile(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b'), '[EMAIL]'),
     # Phone numbers (various formats)
     (re.compile(r'\b\d{3}[-.]?\d{3}[-.]?\d{4}\b'), '[PHONE]'),
     # SSN
     (re.compile(r'\b\d{3}-\d{2}-\d{4}\b'), '[SSN]'),
     # Credit card (basic pattern)
     (re.compile(r'\b(?:\d{4}[-\s]?){3}\d{4}\b'), '[CARD]'),
-    # API keys (common formats)
-    (re.compile(r'(?:sk-|csk-|sk_nous_)[A-Za-z0-9]{20,}'), '[API_KEY]'),
+    # API keys (common formats, including hyphen/underscore prefixes like sk-or-v1-, sk-proj-, apikey-)
+    (re.compile(r'(?:sk-|csk-|sk_nous_|apikey-)[A-Za-z0-9_-]{20,}'), '[API_KEY]'),
     # IP addresses
     (re.compile(r'\b(?:\d{1,3}\.){3}\d{1,3}\b'), '[IP]'),
 ]
 
 # Tags that should never be sent to cloud judging
 EXCLUDED_TAGS = {"secret", "private", "credential", "password"}
+_CREDENTIAL_INDICATORS = ("password", "secret", "api_key", "apikey", "token", "credential")
 
 
 def redact_pii(text: str) -> str:
@@ -473,11 +526,10 @@ def should_exclude_from_judging(record: MemoryRecord) -> bool:
 
     # Check content for credential patterns
     content_lower = record.content.lower()
-    credential_indicators = ["password", "secret", "api_key", "token", "credential"]
-    if any(indicator in content_lower for indicator in credential_indicators):
+    if any(indicator in content_lower for indicator in _CREDENTIAL_INDICATORS):
         # Only exclude if it looks like an actual credential, not just a mention
         # e.g. "the password is X" vs "passwords should be hashed"
-        if re.search(r'(?:password|secret|api_?key|token|credential)\s*[=:]\s*\S+', content_lower):
+        if _CREDENTIAL_VALUE_RE.search(content_lower):
             return True
 
     return False

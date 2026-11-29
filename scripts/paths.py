@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Iterator
 from pathlib import Path
 
 # Directories that may hold another user's Hermes install (root cron jobs).
@@ -70,7 +71,7 @@ def looks_like_hermes_home(path: Path) -> bool:
     return any((path / marker).exists() for marker in _HERMES_MARKERS)
 
 
-def _probe_hermes_homes():
+def _probe_hermes_homes() -> Iterator[Path]:
     """Yield candidate Hermes homes in priority order (env var excluded)."""
     # 1. This module's own deployment dir: deployed scripts live in
     #    <hermes_home>/scripts/, so the parent is the install root.
@@ -87,8 +88,11 @@ def _probe_hermes_homes():
         except OSError:
             continue
         for entry in entries:
-            if entry.is_dir():
-                yield entry / ".hermes"
+            try:
+                if entry.is_dir():
+                    yield entry / ".hermes"
+            except OSError:
+                continue
 
 
 def resolve_hermes_home() -> Path:
@@ -98,7 +102,7 @@ def resolve_hermes_home() -> Path:
         return Path(env)  # explicit — always wins
     for candidate in _probe_hermes_homes():
         if looks_like_hermes_home(candidate):
-            return Path(str(candidate))
+            return candidate
     return Path.home() / ".hermes"
 
 
@@ -145,15 +149,24 @@ def env_file_candidates(hermes_home: Path | None = None) -> list[Path]:
     """Candidate .env files in priority order (existing files only)."""
     home = hermes_home if hermes_home is not None else resolve_hermes_home()
     candidates = [home / ".env", Path.home() / ".hermes" / ".env"]
-    seen, out = set(), []
+    seen: set[Path] = set()
+    out: list[Path] = []
     for path in candidates:
         try:
-            if path.is_file() and str(path) not in seen:
-                seen.add(str(path))
+            resolved = path.resolve()
+            if path.is_file() and resolved not in seen:
+                seen.add(resolved)
                 out.append(path)
         except OSError:
             continue
     return out
+
+
+def _strip_outer_quotes(value: str) -> str:
+    """Strip a single matching pair of outer single or double quotes."""
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1]
+    return value
 
 
 def read_env_var(name: str, hermes_home: Path | None = None) -> str:
@@ -161,13 +174,20 @@ def read_env_var(name: str, hermes_home: Path | None = None) -> str:
     value = os.environ.get(name, "").strip()
     if value:
         return value
+    prefix = name + "="
     for env_file in env_file_candidates(hermes_home):
         try:
             for line in env_file.read_text(encoding="utf-8").splitlines():
                 line = line.strip()
-                if not line or line.startswith("#") or not line.startswith(name + "="):
+                if not line or line.startswith("#"):
                     continue
-                return line.split("=", 1)[1].strip().strip("\"'")
+                if line.startswith("export "):
+                    line = line[7:].lstrip()
+                if not line.startswith(prefix):
+                    continue
+                val = _strip_outer_quotes(line.split("=", 1)[1].strip())
+                if val:
+                    return val
         except OSError:
             continue
     return ""
@@ -187,7 +207,4 @@ def resolve_wiki_dir(hermes_home: Path | None = None) -> Path:
     hermes_user_wiki = home.parent / "wiki"
     if hermes_user_wiki.is_dir():
         return hermes_user_wiki
-    current_user_wiki = Path.home() / "wiki"
-    if current_user_wiki.is_dir():
-        return current_user_wiki
-    return current_user_wiki
+    return Path.home() / "wiki"

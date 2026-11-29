@@ -48,6 +48,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 import unicodedata
 from dataclasses import dataclass
@@ -81,6 +82,15 @@ PIN_MARKERS = (
     "[always inject]",
     "[always-inject]",
 )
+# Optional expiring pin syntax: [pin:YYYY-MM] or [pin:YYYY-MM-DD].
+# Treated as hard-keep while today (UTC) <= expiry; decays to weighted scoring after.
+_EXPIRING_PIN_RE = re.compile(r"\[pin:(\d{4}-\d{2}(?:-\d{2})?)\]", re.IGNORECASE)
+
+# L1 pointer-compaction defaults (when all remaining L1 entries are hard-kept).
+COMPACT_MIN_CHARS = 160
+COMPACT_TARGET_CHARS = 120
+COMPACT_MIN_SAVINGS = 20
+_L2_POINTER_SUFFIX = " (details in L2)"
 
 # Hard-offload content patterns (regex, case-insensitive).
 DEFAULT_OFFLOAD_PATTERNS = (
@@ -94,6 +104,9 @@ DEFAULT_OFFLOAD_PATTERNS = (
     r"\b(?:detailed )?log(?:s| entry| entries)? (?:from|of|about)\b",
     r"\btemporary observation\b",
 )
+
+# Pre-compiled default offload regexes (avoid recompiling on every classify call).
+_DEFAULT_OFFLOAD_RES = tuple(re.compile(p, re.IGNORECASE) for p in DEFAULT_OFFLOAD_PATTERNS)
 
 # Weighted scoring rules (v3.0 spec section 7 table).
 SCORE_RULES = (
@@ -109,6 +122,21 @@ SCORE_RULES = (
     ("SCORE_TIME_LIMITED", r"\b(?:temporary|transient|current session)\b", -3),
     ("SCORE_PRICING_HISTORY", r"\b(?:pricing|price per|version history)\b", -2),
 )
+
+# Pre-compiled weighted scoring rules for hot-path classification.
+_COMPILED_SCORE_RULES = tuple(
+    (rule_id, re.compile(pattern, re.IGNORECASE), pts)
+    for rule_id, pattern, pts in SCORE_RULES
+)
+
+# Hard-gate rule IDs — entries matched by these are never sent to Jev importance.
+_HARD_RULE_IDS = frozenset((
+    "RULE_SECRET_QUARANTINE",
+    "RULE_EXPLICIT_PIN",
+    "RULE_ESSENTIAL_PREFIX",
+    "RULE_TAG_OFFLOAD",
+    "RULE_OFFLOAD_PATTERN",
+))
 
 # Disposition thresholds.
 ESSENTIAL_SCORE = 3  # score >= 3 -> essential
@@ -157,9 +185,14 @@ PROTECTED_VALUE_PATTERNS = (
 _MARKDOWN_BULLETS_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+", re.MULTILINE)
 _QUOTES_DASHES = {"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"',
                   "\u2013": "-", "\u2014": "-", "\u2212": "-"}
+_QUOTES_DASHES_TRANS = str.maketrans(_QUOTES_DASHES)
+_WHITESPACE_RE = re.compile(r"\s+")
 _PUNCT_SEP_RE = re.compile(r"([(),;:!?])")
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _TRAILING_PUNCT = ".,;:!?"  # stripped via str.rstrip (linear, no regex)
+_SEGMENT_SPLIT_RE = re.compile(r"[.;] ")
+_POSSESSIVE_RE = re.compile(r"'s\b")
+_SUBJECT_TRAIL_S_RE = re.compile(r"'?s$")
 
 # Negation markers — mismatched negation blocks duplicate collapsing.
 _NEGATION_RE = re.compile(r"\b(?:not|never|no longer|cannot|can't|n't)\b")
@@ -298,14 +331,13 @@ def normalize_text(content: str) -> NormalizedMemory:
     text = unicodedata.normalize("NFKC", original)
     # 5. Markdown bullet / harmless formatting removal
     text = _MARKDOWN_BULLETS_RE.sub("", text)
-    # 4. Quote and dash normalization
-    for src, dst in _QUOTES_DASHES.items():
-        text = text.replace(src, dst)
+    # 4. Quote and dash normalization (single-pass C translation table)
+    text = text.translate(_QUOTES_DASHES_TRANS)
     # 2. Lowercase, 3. whitespace collapse
-    text = re.sub(r"\s+", " ", text).strip().lower()
+    text = _WHITESPACE_RE.sub(" ", text).strip().lower()
     # 6. Punctuation separation
     text = _PUNCT_SEP_RE.sub(r" \1 ", text)
-    text = re.sub(r"\s+", " ", text).strip()
+    text = _WHITESPACE_RE.sub(" ", text).strip()
     # Trailing punctuation removal (exact-dup hash consistency)
     text = text.rstrip(_TRAILING_PUNCT)
 
@@ -335,7 +367,7 @@ def _normalize_attribute(attr: str) -> str:
 
 def _make_claim(subject, attr, value, old, seg, seg_ts):
     """Build Claim(s) from a pattern match, applying transition semantics."""
-    subject = re.sub(r"'?s$", "", subject.strip())
+    subject = _SUBJECT_TRAIL_S_RE.sub("", subject.strip())
     value = value.strip()
     old = (old or "").strip()
     marker = "explicit_transition" if _TRANSITION_RE.search(seg) else None
@@ -377,7 +409,7 @@ def _parse_claims(normalized: str) -> list[Claim]:
         return claims
 
     # Sentence-ish segmentation.
-    segments = [s.strip() for s in re.split(r"[.;] ", normalized) if s.strip()]
+    segments = [s.strip() for s in _SEGMENT_SPLIT_RE.split(normalized) if s.strip()]
     for seg in segments:
         seg = seg.rstrip(_TRAILING_PUNCT)
         # Leading date prefix ("2026-08-01: Hindsight ...") -> claim timestamp.
@@ -389,7 +421,7 @@ def _parse_claims(normalized: str) -> list[Claim]:
         if not seg:
             continue
         # Possessive normalization: "user's legal name" -> "users legal name"
-        seg = re.sub(r"'s\b", "s", seg)
+        seg = _POSSESSIVE_RE.sub("s", seg)
         for pattern in _CLAIM_PATTERNS:
             m = pattern.match(seg)
             if not m:
@@ -423,11 +455,26 @@ def _normalize_all(entries):
     for e in entries:
         content, tags, rid, created, updated = _as_record(e)
         nm = normalize_text(content)
-        ts = updated or created or nm.timestamp
+        meta_ts = updated or created
+        ts = meta_ts or nm.timestamp
+        claims = nm.claims
+        # Propagate record metadata timestamps to parsed claims that lack an
+        # inline date prefix so real Hindsight records participate in
+        # timestamped state-change contradiction resolution.
+        if meta_ts and claims and any(c.timestamp is None for c in claims):
+            meta_ts_str = str(meta_ts)
+            claims = tuple(
+                c if c.timestamp is not None else Claim(
+                    subject=c.subject, attribute=c.attribute, value=c.value,
+                    timestamp=meta_ts_str, temporal_marker=c.temporal_marker,
+                    confidence=c.confidence, is_old_value=c.is_old_value,
+                )
+                for c in claims
+            )
         results.append(NormalizedMemory(
             original=nm.original, normalized=nm.normalized,
             tokens=nm.tokens, significant_tokens=nm.significant_tokens,
-            protected_values=nm.protected_values, claims=nm.claims,
+            protected_values=nm.protected_values, claims=claims,
             negated=nm.negated, temporal_marker=nm.temporal_marker,
             timestamp=str(ts) if ts else None, tags=tags, record_id=rid,
         ))
@@ -469,6 +516,109 @@ def parse_l1_entries(content: str) -> list[str]:
         if stripped:
             entries.append(stripped)
     return entries
+
+
+def has_active_pin(text: str, today: str | None = None) -> bool:
+    """True if text carries a permanent pin marker or a non-expired [pin:YYYY-MM(-DD)]."""
+    low = text.lower()
+    if any(marker in low for marker in PIN_MARKERS):
+        return True
+    m = _EXPIRING_PIN_RE.search(text)
+    if not m:
+        return False
+    expiry = m.group(1)
+    ref_today = today if today is not None else time.strftime("%Y-%m-%d", time.gmtime())
+    # Compare at the same granularity: YYYY-MM vs YYYY-MM, or YYYY-MM-DD vs YYYY-MM-DD.
+    return ref_today[:len(expiry)] <= expiry
+
+
+def _extract_protected_spans(text: str) -> list[tuple[str, str]]:
+    """Return (normalized_value, raw_span) pairs for all protected values in text."""
+    seen: set[str] = set()
+    spans: list[tuple[str, str]] = []
+    for _name, pattern, group in PROTECTED_VALUE_PATTERNS:
+        for m in pattern.finditer(text):
+            raw_val = m.group(group) if group else m.group()
+            norm = raw_val.strip().rstrip(_TRAILING_PUNCT).lower()
+            if norm not in seen:
+                seen.add(norm)
+                spans.append((norm, m.group(0).strip().rstrip(_TRAILING_PUNCT)))
+    return spans
+
+
+def _truncate_at_boundary(text: str, budget: int) -> str:
+    """Truncate text cleanly at a clause/sentence/word boundary within budget chars."""
+    if len(text) <= budget:
+        return text
+    window = text[:budget]
+    # Prefer sentence/clause boundaries in the back half of the window.
+    min_cut = max(20, budget // 2)
+    for sep in (". ", "; ", " — ", ", "):
+        pos = window.rfind(sep)
+        if pos >= min_cut:
+            return window[:pos].rstrip(" ,;:-")
+    space = window.rfind(" ")
+    if space >= min_cut:
+        return window[:space].rstrip(" ,;:-")
+    return window.rstrip(" ,;:-")
+
+
+def compact_l1_entry(
+    entry: str,
+    max_chars: int = COMPACT_TARGET_CHARS,
+    min_chars: int = COMPACT_MIN_CHARS,
+) -> str | None:
+    """Compact a verbose L1 entry into a protected-value-safe L2 pointer stub.
+
+    Deterministic and fail-safe:
+      - Never compacts secret-like entries (SECRET_RE -> None).
+      - Skips entries already compacted (containing '(details in L2)') or
+        shorter than min_chars.
+      - Preserves every protected value (URL, port, IP, email, semver, model,
+        date, path, quantity, bool) and any active pin marker in the original.
+      - Returns None unless the stub saves at least COMPACT_MIN_SAVINGS chars
+        while keeping all protected values intact.
+    """
+    cleaned = _WHITESPACE_RE.sub(" ", entry).strip()
+    if len(cleaned) < min_chars or _L2_POINTER_SUFFIX.strip().lower() in cleaned.lower():
+        return None
+    if SECRET_RE.search(cleaned):
+        return None
+
+    # Identify any pin marker to preserve so hard-keep status survives compaction.
+    low = cleaned.lower()
+    pin_token = next((m for m in PIN_MARKERS if m in low), None)
+    if pin_token is None:
+        exp_m = _EXPIRING_PIN_RE.search(cleaned)
+        if exp_m:
+            pin_token = exp_m.group(0)
+
+    protected_spans = _extract_protected_spans(cleaned)
+    original_protected = {norm for norm, _ in protected_spans}
+
+    # Reserve room for suffix and optional pin marker.
+    pin_reserve = (len(pin_token) + 1) if pin_token else 0
+    base_budget = max(40, max_chars - len(_L2_POINTER_SUFFIX) - pin_reserve)
+    head = _truncate_at_boundary(cleaned, base_budget)
+
+    # Ensure every protected value from the original survives in the stub.
+    present = _extract_protected_values(head)
+    missing_spans = [span for norm, span in protected_spans if norm not in present]
+
+    parts = [head]
+    if missing_spans:
+        parts.append("; " + ", ".join(missing_spans))
+    body = "".join(parts)
+    if pin_token and pin_token.lower() not in body.lower():
+        body = f"{body} {pin_token}"
+    stub = f"{body}{_L2_POINTER_SUFFIX}"
+
+    # Strict safety verification: must actually save space AND lose zero protected values.
+    if len(stub) > len(cleaned) - COMPACT_MIN_SAVINGS:
+        return None
+    if not original_protected.issubset(_extract_protected_values(stub)):
+        return None
+    return stub
 
 
 def load_config():
@@ -542,8 +692,8 @@ def audit_log(operation: str, memory_id: str, rule: str, confidence: str,
         "reason": reason,
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
+    tmp: str | None = None
     try:
-        import tempfile
         AUDIT_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
         with open(AUDIT_LOG_FILE, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry) + "\n")
@@ -557,8 +707,13 @@ def audit_log(operation: str, memory_id: str, rule: str, confidence: str,
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, str(AUDIT_LOG_FILE))
+            tmp = None
     except Exception:  # noqa: S110 - audit is best-effort, never block  # nosec B110
-        pass  # noqa: S110
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 # === Importance classification ===
@@ -578,13 +733,18 @@ def classify_importance_detailed(entries, context=None):
     Returns list of ImportanceDecision in input order.
     """
     cfg = load_config()
-    essential_prefixes = tuple(DEFAULT_ESSENTIAL_PREFIXES) + tuple(cfg["essential_prefixes"])
-    offload_res = [re.compile(p, re.IGNORECASE) for p in DEFAULT_OFFLOAD_PATTERNS]
-    offload_res += [re.compile(p, re.IGNORECASE) for p in cfg["offload_patterns"]]
+    essential_prefixes = DEFAULT_ESSENTIAL_PREFIXES + tuple(cfg["essential_prefixes"])
+    extra_offload = cfg["offload_patterns"]
+    offload_res = (
+        _DEFAULT_OFFLOAD_RES + tuple(re.compile(p, re.IGNORECASE) for p in extra_offload)
+        if extra_offload else _DEFAULT_OFFLOAD_RES
+    )
 
     decisions = []
+    contents = []
     for i, entry in enumerate(entries):
         content, tags, _rid, _c, _u = _as_record(entry)
+        contents.append(content)
         stripped = content.strip()
 
         # Secret-like content: quarantine — never auto-copied to Hindsight.
@@ -596,10 +756,8 @@ def classify_importance_detailed(entries, context=None):
             ))
             continue
 
-        low = stripped.lower()
-
-        # Hard keep: explicit pin marker or tag.
-        if any(marker in low for marker in PIN_MARKERS) or "pin" in tags or "pinned" in tags:
+        # Hard keep: explicit pin marker (permanent or non-expired TTL) or tag.
+        if has_active_pin(stripped) or "pin" in tags or "pinned" in tags:
             decisions.append(ImportanceDecision(
                 index=i, disposition="essential", score=100,
                 matched_rules=("RULE_EXPLICIT_PIN",),
@@ -635,11 +793,11 @@ def classify_importance_detailed(entries, context=None):
             ))
             continue
 
-        # Weighted scoring.
+        # Weighted scoring (uses pre-compiled regexes).
         score = 0
         matched = []
-        for rule_id, pattern, pts in SCORE_RULES:
-            if re.search(pattern, stripped, re.IGNORECASE):
+        for rule_id, compiled_re, pts in _COMPILED_SCORE_RULES:
+            if compiled_re.search(stripped):
                 score += pts
                 matched.append(rule_id)
         disposition = "essential" if score >= ESSENTIAL_SCORE else "offloadable"
@@ -662,11 +820,10 @@ def classify_importance_detailed(entries, context=None):
 
         if _llm_judge.is_available():
             weighted = [
-                (d.index, entries[d.index])
+                (d.index, contents[d.index])
                 for d in decisions
                 if d.disposition in ("essential", "offloadable")
-                and any(r.startswith("RULE_WEIGHTED") or "weighted rules" in r or "no rules matched" in r
-                        for r in (d.reason,))
+                and not _HARD_RULE_IDS.intersection(d.matched_rules)
             ]
             if weighted:
                 jev_verdicts, _status = _llm_judge.judge_importance(weighted)
@@ -740,44 +897,46 @@ def _generate_candidates(norms):
     """
     by_token: dict[str, list[int]] = {}
     by_trigram: dict[tuple[str, str, str], list[int]] = {}
-    doc_freq: dict[str, int] = {}
 
     for i, nm in enumerate(norms):
-        for tok in nm.significant_tokens:
+        sig = nm.significant_tokens
+        for tok in sig:
             by_token.setdefault(tok, []).append(i)
-            doc_freq[tok] = doc_freq.get(tok, 0) + 1
-        if len(nm.significant_tokens) >= TRIGRAM_MIN_TOKENS:
-            for tri in _trigrams(nm.significant_tokens):
+        if len(sig) >= TRIGRAM_MIN_TOKENS:
+            for tri in _trigrams(sig):
                 by_trigram.setdefault(tri, []).append(i)
 
     pair_counts: dict[tuple[int, int], int] = {}
-    for tok, idxs in by_token.items():
-        if doc_freq[tok] > RARE_TOKEN_DOC_FREQ or len(idxs) > MAX_INDEX_LIST:
+    for idxs in by_token.values():
+        if len(idxs) > RARE_TOKEN_DOC_FREQ or len(idxs) > MAX_INDEX_LIST:
             continue
         for a in range(len(idxs)):
+            ia = idxs[a]
             for b in range(a + 1, len(idxs)):
-                pair = (idxs[a], idxs[b])
+                pair = (ia, idxs[b])
                 pair_counts[pair] = pair_counts.get(pair, 0) + 1
-    for _tri, idxs in by_trigram.items():
+    for idxs in by_trigram.values():
         if len(idxs) > MAX_INDEX_LIST:
             continue
         for a in range(len(idxs)):
+            ia = idxs[a]
             for b in range(a + 1, len(idxs)):
-                pair = (idxs[a], idxs[b])
-                pair_counts[pair] = pair_counts.get(pair, 0) + 1
+                pair = (ia, idxs[b])
+                # >= 1 shared trigram is sufficient on its own (weight 2).
+                pair_counts[pair] = pair_counts.get(pair, 0) + 2
 
     candidates = sorted(k for k, n in pair_counts.items() if n >= 2)
 
     # Enforce per-entry cap deterministically.
-    per_entry: dict[int, list[int]] = {}
+    per_entry: dict[int, int] = {}
     kept = []
     for i, j in candidates:
-        if len(per_entry.get(i, ())) >= MAX_CANDIDATES_PER_ENTRY:
+        ci = per_entry.get(i, 0)
+        cj = per_entry.get(j, 0)
+        if ci >= MAX_CANDIDATES_PER_ENTRY or cj >= MAX_CANDIDATES_PER_ENTRY:
             continue
-        if len(per_entry.get(j, ())) >= MAX_CANDIDATES_PER_ENTRY:
-            continue
-        per_entry.setdefault(i, []).append(j)
-        per_entry.setdefault(j, []).append(i)
+        per_entry[i] = ci + 1
+        per_entry[j] = cj + 1
         kept.append((i, j))
     return kept
 
@@ -796,6 +955,21 @@ def _containment(a: frozenset, b: frozenset) -> float:
     return len(a & b) / smallest
 
 
+class _DescStr:
+    """Reverse-order string wrapper for descending timestamp sort keys."""
+
+    __slots__ = ("val",)
+
+    def __init__(self, val: str):
+        self.val = val
+
+    def __lt__(self, other: _DescStr) -> bool:
+        return self.val > other.val
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _DescStr) and self.val == other.val
+
+
 def _canonical_choice(indices, norms):
     """Deterministic canonical selection (v3.0 spec section 8).
 
@@ -809,10 +983,11 @@ def _canonical_choice(indices, norms):
             0 if ("canonical" in nm.tags or "pinned" in nm.tags) else 1,
             0 if nm.record_id else 1,
             -len(nm.significant_tokens),
-            nm.timestamp or "",
+            0 if nm.timestamp else 1,
+            _DescStr(nm.timestamp or ""),
             i,
         )
-    return sorted(indices, key=rank)[0]
+    return min(indices, key=rank)
 
 
 def _lexical_confidence(a: NormalizedMemory, b: NormalizedMemory) -> str | None:
@@ -967,6 +1142,12 @@ def detect_contradictions(entries):
     """
     if len(entries) < 2:
         return []
+    cfg = load_config()
+    extra_state = cfg.get("state_attributes") or []
+    state_attrs = (
+        STATE_ATTRIBUTES | frozenset(_normalize_attribute(a) for a in extra_state)
+        if extra_state else STATE_ATTRIBUTES
+    )
     norms = _normalize_all(entries)
 
     # Index CURRENT claims by (subject, attribute). Old-value claims from
@@ -990,12 +1171,16 @@ def detect_contradictions(entries):
             # Pathological input (e.g. 500 entries all claiming the same
             # key with distinct values) — report only the most recent pair
             # deterministically; flag the rest as one aggregate issue.
-            newest = max(members, key=lambda mc: mc[1].timestamp or "")
-            oldest = min(members, key=lambda mc: mc[1].timestamp or "")
+            dated = [mc for mc in members if mc[1].timestamp]
+            pool = dated if len(dated) >= 2 else members
+            newest = max(pool, key=lambda mc: mc[1].timestamp or "")
+            oldest = min(pool, key=lambda mc: mc[1].timestamp or "")
             if newest[0] != oldest[0] and newest[1].value != oldest[1].value:
                 pair_key = (min(newest[0], oldest[0]), max(newest[0], oldest[0]))
                 seen_pairs.add(pair_key)
-                result = _classify_conflict(newest[0], oldest[0], newest[1], oldest[1], old_claims)
+                result = _classify_conflict(
+                    newest[0], oldest[0], newest[1], oldest[1], old_claims, state_attrs
+                )
                 if result is not None:
                     contradictions.append(result)
             continue
@@ -1009,13 +1194,13 @@ def detect_contradictions(entries):
                 if pair_key in seen_pairs:
                     continue
                 seen_pairs.add(pair_key)
-                result = _classify_conflict(i, j, claim_a, claim_b, old_claims)
+                result = _classify_conflict(i, j, claim_a, claim_b, old_claims, state_attrs)
                 if result is not None:
                     contradictions.append(result)
     return contradictions
 
 
-def _classify_conflict(i, j, claim_a, claim_b, old_claims):
+def _classify_conflict(i, j, claim_a, claim_b, old_claims, state_attrs=STATE_ATTRIBUTES):
     """Apply the resolution policy to one conflicting current-claim pair.
 
     old_claims maps entry index -> superseded (old-value) claims parsed from
@@ -1035,7 +1220,7 @@ def _classify_conflict(i, j, claim_a, claim_b, old_claims):
             "reason": f"stable attribute '{attr}' conflicts — human review required",
         }
 
-    is_state = attr in STATE_ATTRIBUTES
+    is_state = attr in state_attrs
     explicit_a = claim_a.temporal_marker == "explicit_transition"
     explicit_b = claim_b.temporal_marker == "explicit_transition"
 

@@ -696,3 +696,122 @@ class TestParseL1Entries:
                 assert entries == ["IrisBot: Linux host.", "Old provider ranking from 2025."]
                 used, _ = mo.get_memory_usage()
                 assert used == sum(len(e) for e in entries)
+
+
+class TestAuditRegressions:
+    """Regression tests for bugs found during code audit."""
+
+    def test_canonical_choice_prefers_newer_timestamp_and_dated_over_undated(self):
+        entries = [
+            {"id": "a", "content": "Hindsight port is 8888.", "created_at": "2026-01-01"},
+            {"id": "b", "content": "Hindsight port is 8888.", "created_at": "2026-09-01"},
+            {"id": "c", "content": "Hindsight port is 8888."},
+        ]
+        groups = mh.semantic_dedup(entries)
+        assert len(groups) == 1
+        assert groups[0]["canonical"] == 1  # newest dated entry wins
+
+    def test_contradiction_uses_record_metadata_timestamp_without_inline_date(self):
+        """Real Hindsight records store timestamps in created_at/updated_at, not inline."""
+        entries = [
+            {"id": "a", "content": "Hindsight provider is direct.",
+             "created_at": "2026-07-01T00:00:00Z"},
+            {"id": "b", "content": "Hindsight provider is OpenRouter.",
+             "created_at": "2026-08-01T00:00:00Z"},
+        ]
+        cons = mh.detect_contradictions(entries)
+        assert len(cons) == 1
+        assert cons[0]["resolution"] == "recency_wins"
+        assert cons[0]["confidence"] == "high"
+        assert cons[0]["older_index"] == 0
+        assert cons[0]["newer_index"] == 1
+
+    def test_custom_state_attributes_honored(self, tmp_path):
+        cfg = tmp_path / "memory_heuristics.json"
+        cfg.write_text(json.dumps({"state_attributes": ["region"]}), encoding="utf-8")
+        entries = [
+            {"id": "a", "content": "Cluster region is us-east.", "created_at": "2026-07-01"},
+            {"id": "b", "content": "Cluster region is eu-west.", "created_at": "2026-08-01"},
+        ]
+        with patch.object(mh, "CONFIG_FILE", cfg):
+            cons = mh.detect_contradictions(entries)
+        assert len(cons) == 1
+        assert cons[0]["resolution"] == "recency_wins"
+        assert cons[0]["older_index"] == 0
+
+    def test_single_shared_trigram_generates_candidate(self):
+        # Create 6 identical common-token docs so tokens exceed RARE_TOKEN_DOC_FREQ (5),
+        # plus 2 long docs sharing a unique trigram.
+        base = "alpha bravo charlie delta echo foxtrot golf hotel"
+        entries = [base for _ in range(6)]
+        entries.append(base + " india juliet kilo")
+        entries.append(base + " india juliet lima")
+        norms = mh._normalize_all(entries)
+        cands = mh._generate_candidates(norms)
+        assert (6, 7) in cands
+
+    def test_classify_importance_detailed_with_dict_entries_and_jev(self, monkeypatch):
+        import llm_judge
+        monkeypatch.setattr(llm_judge, "is_available", lambda: True)
+        captured = {}
+
+        def fake_judge(weighted):
+            captured["weighted"] = weighted
+            return {0: "essential"}, "ok"
+
+        monkeypatch.setattr(llm_judge, "judge_importance", fake_judge)
+        entries = [{"id": "m1", "content": "Neutral note about deployment workflow"}]
+        decisions = mh.classify_importance_detailed(entries)
+        assert captured["weighted"] == [(0, "Neutral note about deployment workflow")]
+        assert decisions[0].disposition == "essential"
+        assert "RULE_JEV_IMPORTANCE" in decisions[0].matched_rules
+
+
+class TestL1OptimizationHelpers:
+    """Tests for expiring pins and protected-value-safe L1→L2 pointer compaction."""
+
+    def test_expiring_pin_active_vs_expired(self):
+        assert mh.has_active_pin("Watch billing [pin:2099-12]", today="2026-11-28") is True
+        assert mh.has_active_pin("Watch billing [pin:2026-11]", today="2026-11-28") is True
+        assert mh.has_active_pin("Watch billing [pin:2026-10]", today="2026-11-28") is False
+        assert mh.has_active_pin("Watch billing [pin:2026-11-27]", today="2026-11-28") is False
+
+        entries = [
+            "Temporary migration watch [pin:2099-12]",
+            "Temporary migration watch [pin:2020-01]",
+        ]
+        essential, offloadable = mh.classify_importance(entries)
+        assert 0 in essential
+        assert 1 in offloadable
+
+    def test_compact_l1_entry_preserves_protected_values_and_prefix(self):
+        verbose = (
+            "Hindsight: localhost:8888, bank main. Runs gpt-oss-120b via Cerebras for extraction, "
+            "switched from direct API on 2026-08-01 after rate-limit issues. Knowledge Pages enabled "
+            "on v0.9.1; consolidate daily with automatic smoke tests and contradiction scanning."
+        )
+        stub = mh.compact_l1_entry(verbose)
+        assert stub is not None
+        assert len(stub) < len(verbose) - mh.COMPACT_MIN_SAVINGS
+        assert stub.startswith("Hindsight: localhost:8888")
+        assert stub.endswith("(details in L2)")
+        assert mh._extract_protected_values(verbose).issubset(mh._extract_protected_values(stub))
+
+    def test_compact_l1_entry_preserves_pin_marker(self):
+        verbose = (
+            "Always check database migrations before deploying to staging, verify schema rollbacks, "
+            "confirm backup snapshots exist, and run smoke checks against staging before production [pin]"
+        )
+        stub = mh.compact_l1_entry(verbose)
+        assert stub is not None
+        assert "[pin]" in stub
+        assert stub.endswith("(details in L2)")
+        assert len(stub) < len(verbose) - mh.COMPACT_MIN_SAVINGS
+
+    def test_compact_l1_entry_refuses_secrets_and_already_compacted(self):
+        quarantined = "IrisBot: " + "x" * 160 + " token=example_secret_value"
+        assert mh.compact_l1_entry(quarantined) is None
+        already = "IrisBot: " + "x" * 160 + " (details in L2)"
+        assert mh.compact_l1_entry(already) is None
+        short = "IrisBot: Linux 6.8 host"
+        assert mh.compact_l1_entry(short) is None

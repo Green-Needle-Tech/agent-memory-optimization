@@ -60,7 +60,7 @@ import paths  # noqa: E402  (location-aware resolution, ships with this repo)
 
 # === Config (environment-overridable) ===
 HERMES_HOME = paths.resolve_hermes_home()
-JUDGE_ENABLED = os.environ.get("JUDGE_ENABLED", "1") not in ("0", "false", "no")
+JUDGE_ENABLED = os.environ.get("JUDGE_ENABLED", "1").strip().lower() not in ("0", "false", "no")
 JUDGE_MODEL = os.environ.get("JUDGE_MODEL", "jev-1.13.0")
 TYPESAFE_URL = os.environ.get(
     "TYPESAFE_URL", "https://api.typesafe.ai/v1/systemone"
@@ -158,19 +158,16 @@ def _prepare(candidates):
     Returns (state_lines, sent_indices) — sent_indices maps state
     positions back to candidate indices.
     """
-    try:
-        from memory_records import MemoryRecord, redact_pii, should_exclude_from_judging
-    except ImportError:
-        sys.path.insert(0, str(Path(__file__).parent))
-        from memory_records import MemoryRecord, redact_pii, should_exclude_from_judging
+    from memory_records import MemoryRecord, redact_pii, should_exclude_from_judging
 
     lines = []
     sent_indices = []
     for idx, content in candidates[:JUDGE_MAX_ENTRIES]:
-        rec = MemoryRecord(id=str(idx), content=content, fact_type="world")
+        text = content if isinstance(content, str) else str(content)
+        rec = MemoryRecord(id=str(idx), content=text, fact_type="world")
         if should_exclude_from_judging(rec):
             continue  # sensitive entry — never sent to the cloud judge
-        redacted = redact_pii(content)[:300]
+        redacted = " ".join(redact_pii(text).splitlines())[:300]
         sent_indices.append(idx)
         lines.append(f"{len(sent_indices) - 1}: {redacted}")
     return lines, sent_indices
@@ -206,6 +203,8 @@ def _call_systemone(state, questions):
         return None
     except json.JSONDecodeError:
         return None
+    if not isinstance(data, dict):
+        return None
     answers = data.get("answers")
     return answers if isinstance(answers, dict) else None
 
@@ -215,7 +214,10 @@ def _answer_for(answers, qid):
     ans = answers.get(qid)
     if not isinstance(ans, dict):
         return None
-    choice = str(ans.get("choice", "")).strip().lower()
+    raw_choice = ans.get("choice")
+    if not isinstance(raw_choice, str):
+        return None
+    choice = raw_choice.strip().lower()
     if not choice:
         return None
     try:
@@ -242,9 +244,7 @@ def judge_importance(candidates):
     Fail-safe: on ANY failure returns ({}, "fallback") — every entry
     keeps its rule-based disposition.
     """
-    if not JUDGE_ENABLED:
-        return {}, "disabled"
-    if not load_api_key():
+    if not JUDGE_ENABLED or not load_api_key():
         return {}, "disabled"
 
     lines, sent_indices = _prepare(candidates)
@@ -298,9 +298,7 @@ def judge_offload_candidates(entries):
     malformed answers, empty verdicts) returns the full input as
     confirmed with status "fallback" — i.e. the rule-based behavior.
     """
-    if not JUDGE_ENABLED:
-        return [i for i, _ in entries], [], "disabled"
-    if not load_api_key():
+    if not JUDGE_ENABLED or not load_api_key():
         return [i for i, _ in entries], [], "disabled"
 
     lines, sent_indices = _prepare(entries)
@@ -320,18 +318,22 @@ def judge_offload_candidates(entries):
     if answers is None:
         return [i for i, _ in entries], [], "fallback"
 
+    sent_pos = {idx: pos for pos, idx in enumerate(sent_indices)}
     confirmed, vetoed = [], []
     any_verdict = False
     for idx, _ in entries:
-        result = None
-        if idx in sent_indices:
-            result = _answer_for(answers, f"e{sent_indices.index(idx)}")
+        pos = sent_pos.get(idx)
+        result = _answer_for(answers, f"e{pos}") if pos is not None else None
         if result is None:
             # Not sent (sensitive/excluded/over cap) or no answer:
             # keep the rule-based verdict — offload.
             confirmed.append(idx)
             continue
         choice, confidence = result
+        if choice not in (VERDICT_OFFLOAD, VERDICT_KEEP):
+            # Unknown choice: keep rule-based verdict (offload).
+            confirmed.append(idx)
+            continue
         any_verdict = True
         if choice == VERDICT_KEEP and confidence >= JUDGE_MIN_CONFIDENCE:
             vetoed.append(idx)

@@ -194,6 +194,19 @@ class TestReadEnvVar:
         monkeypatch.setattr(llm_judge, "HERMES_HOME", tmp_path)
         assert llm_judge.load_api_key() == "apikey-judge"
 
+    def test_export_prefix_and_empty_fallback(self, monkeypatch, tmp_path):
+        monkeypatch.delenv("TEST_EXPORT_KEY", raising=False)
+        hermes = tmp_path / "deploy"
+        hermes.mkdir()
+        (hermes / ".env").write_text("TEST_EXPORT_KEY=\n", encoding="utf-8")
+        home = tmp_path / "home"
+        (home / ".hermes").mkdir(parents=True)
+        (home / ".hermes" / ".env").write_text(
+            'export TEST_EXPORT_KEY="val-from-fallback"\n', encoding="utf-8"
+        )
+        monkeypatch.setenv("HOME", str(home))
+        assert paths.read_env_var("TEST_EXPORT_KEY", hermes_home=hermes) == "val-from-fallback"
+
 
 # ============================================================================
 # WIKI_DIR resolution

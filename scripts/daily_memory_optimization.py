@@ -73,6 +73,7 @@ Output only when something needs attention; else silent. Exit 0 always
 import argparse
 import contextlib
 import dataclasses
+import hashlib
 import html
 import json
 import os
@@ -84,7 +85,7 @@ import types
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 # Rule-based heuristics module (v3.0 — replaces llm_judge entirely)
 # paths (v3.3) — location-aware resolution, ships with this repo
@@ -350,15 +351,27 @@ def try_resolve_issues_with_rules(issues):
     return resolved, unresolved
 
 
+def _user_md_retain_l2(entry: str, tags: list[str]) -> bool:
+    """Transactionally verify L2 presence or retain a USER.md entry."""
+    if memory_offload and hasattr(memory_offload, "hindsight_recall_check"):
+        if memory_offload.hindsight_recall_check(entry):
+            return True
+    if memory_offload and hasattr(memory_offload, "hindsight_retain"):
+        return bool(memory_offload.hindsight_retain(entry, tags))
+    return False
+
+
 def _prune_user_md(issue):
-    """v3.4: Prune USER.md by offloading non-essential entries to Hindsight.
+    """v3.4+: Prune USER.md via L1 self-dedup, offload, and L2 pointer compaction.
 
     Uses a conservative approach for USER.md (user profile facts):
-    - Only offload entries that match hard-offload patterns (completed tasks,
-      old state, maintenance reports) OR are confirmed duplicates in Hindsight.
-    - Durable preferences, conventions, and identity facts are ALWAYS kept —
-      they don't match the MEMORY.md essential prefixes but are still essential.
-    - Transactional: only removes entries confirmed in L2.
+    - Secrets (SECRET_RE) and active pins (has_active_pin) are ALWAYS kept intact.
+    - Step 1: Collapse exact/strong duplicates inside USER.md itself.
+    - Step 2: Offload entries matching hard-offload patterns (transactional L2 retain).
+    - Step 3: If all remaining entries are durable preferences and USER.md still
+      needs space, compact verbose entries (>= COMPACT_MIN_CHARS) into
+      protected-value-safe L1 pointers after retaining the full entry to L2.
+    - Transactional: only removes/compacts entries confirmed in L2; backs up before rewrite.
 
     Returns resolution text on success, None if no progress was made.
     """
@@ -372,50 +385,83 @@ def _prune_user_md(issue):
         if not entries:
             return None
 
-        # Conservative classification for USER.md:
-        # Only offload entries matching hard-offload patterns (completed tasks,
-        # old state, expired incidents). Durable preferences/conventions are kept.
+        # Step 1: Exact normalized and structured-claim self-dedup inside USER.md.
+        dedup_drop: set[int] = set()
+        if len(entries) >= 2:
+            for grp in memory_heuristics.semantic_dedup(entries):
+                if grp.get("rule") in ("DEDUP_EXACT_NORMALIZED", "DEDUP_STRUCTURED_CLAIM"):
+                    for d_idx in grp.get("duplicates", ()):
+                        if 0 <= d_idx < len(entries):
+                            dedup_drop.add(d_idx)
+        deduped_count = len(dedup_drop)
+        if dedup_drop:
+            entries = [e for i, e in enumerate(entries) if i not in dedup_drop]
+
+        cfg = memory_heuristics.load_config()
+        extra_patterns = cfg.get("offload_patterns") or []
+        offload_res = (
+            memory_heuristics._DEFAULT_OFFLOAD_RES
+            + tuple(re.compile(p, re.IGNORECASE) for p in extra_patterns)
+            if extra_patterns else memory_heuristics._DEFAULT_OFFLOAD_RES
+        )
+
+        # Step 2: Conservative classification for USER.md:
+        # Quarantine secrets and honor active pins unconditionally; only
+        # offload entries matching hard-offload patterns.
         offloadable = []
         essential = []
         for entry in entries:
-            is_offloadable = False
-            # Check against hard-offload regex patterns
-            for pattern in memory_heuristics.DEFAULT_OFFLOAD_PATTERNS:
-                if re.search(pattern, entry, re.IGNORECASE):
-                    is_offloadable = True
-                    break
-            if is_offloadable:
+            stripped = entry.strip()
+            if memory_heuristics.SECRET_RE.search(stripped) or memory_heuristics.has_active_pin(stripped):
+                essential.append(entry)
+                continue
+            if any(pat.search(stripped) for pat in offload_res):
                 offloadable.append(entry)
             else:
                 essential.append(entry)
 
-        if not offloadable:
-            # All entries are durable preferences — can't auto-prune
-            issue.message += " — all entries are durable preferences, manual prune needed"
-            return None
-
         # Transactional offload: retain to L2, track safety
         entries_to_keep = list(essential)
         safe_to_remove = []
+        tags = ["user-profile", "offloaded"]
         for entry in offloadable:
-            tags = ["user-profile", "offloaded"]
-            # Dedup check against Hindsight
-            if memory_offload and hasattr(memory_offload, "hindsight_recall_check"):
-                if memory_offload.hindsight_recall_check(entry):
-                    safe_to_remove.append(entry)
-                    continue
-            # Retain to L2
-            if memory_offload and hasattr(memory_offload, "hindsight_retain"):
-                if memory_offload.hindsight_retain(entry, tags):
-                    safe_to_remove.append(entry)
-                else:
-                    entries_to_keep.append(entry)  # keep on failure
+            if _user_md_retain_l2(entry, tags):
+                safe_to_remove.append(entry)
             else:
-                entries_to_keep.append(entry)  # no offload module — keep
+                entries_to_keep.append(entry)  # keep on failure
 
-        if not safe_to_remove:
-            issue.message += " — offload failed for all candidates, manual prune needed"
+        # Step 3: If still over capacity (or nothing was offloadable), compact
+        # verbose durable entries into L2 pointers (never secrets or active pins).
+        compacted_count = 0
+        if USER_CAP > 0 and (
+            not (safe_to_remove or deduped_count)
+            or sum(len(e) for e in entries_to_keep) / USER_CAP >= MEM_WARN
+        ):
+            for pos in sorted(range(len(entries_to_keep)), key=lambda i: len(entries_to_keep[i]), reverse=True):
+                if (safe_to_remove or deduped_count or compacted_count) and (
+                    sum(len(e) for e in entries_to_keep) / USER_CAP < MEM_WARN
+                ):
+                    break
+                entry = entries_to_keep[pos]
+                if memory_heuristics.SECRET_RE.search(entry) or memory_heuristics.has_active_pin(entry):
+                    continue
+                stub = memory_heuristics.compact_l1_entry(entry)
+                if stub is None:
+                    continue
+                if _user_md_retain_l2(entry, tags):
+                    entries_to_keep[pos] = stub
+                    compacted_count += 1
+
+        if not (safe_to_remove or deduped_count or compacted_count):
+            if not offloadable:
+                issue.message += " — all entries are durable preferences, manual prune needed"
+            else:
+                issue.message += " — offload failed for all candidates, manual prune needed"
             return None
+
+        # Best-effort backup before atomic rewrite
+        if memory_offload and hasattr(memory_offload, "_make_backup") and isinstance(USER_FILE, Path):
+            memory_offload._make_backup(USER_FILE)
 
         # Rewrite USER.md atomically (essential + failed entries only)
         new_content = "".join(f"{entry.strip()}\n§\n" for entry in entries_to_keep)
@@ -423,17 +469,23 @@ def _prune_user_md(issue):
 
         new_len = len(new_content)
         old_len = len(content)
+        parts = []
+        if deduped_count:
+            parts.append(f"deduped {deduped_count}")
+        if safe_to_remove:
+            parts.append(f"offloaded {len(safe_to_remove)} entries")
+        if compacted_count:
+            parts.append(f"compacted {compacted_count} to L2 pointers")
+        summary = ", ".join(parts)
         memory_heuristics.audit_log(
             operation="user_md_prune",
             memory_id="USER.md",
             rule="L1_USER_NEAR_CAPACITY",
             confidence="high",
-            reason=f"offloaded {len(safe_to_remove)} entries to L2, "
-                   f"{old_len}→{new_len} chars",
+            reason=f"{summary}, {old_len}→{new_len} chars",
         )
         return (f"{render_issue(issue)} → resolved "
-                f"(offloaded {len(safe_to_remove)} entries, "
-                f"now {new_len}/{USER_CAP} chars)")
+                f"({summary}, now {new_len}/{USER_CAP} chars)")
     except Exception:
         return None
 
@@ -458,7 +510,11 @@ def _execute_rule_remediation(issue: Issue, action: str):
 
         if action == "invalidate_exact_memory_id":
             mid = issue.context.get("memory_id")
-            if not mid or not ALLOW_DESTRUCTIVE:
+            if not mid:
+                if issue.auto_resolvable and issue.context.get("invalidated"):
+                    return f"{render_issue(issue)} → resolved (informational, already invalidated)"
+                return None
+            if not ALLOW_DESTRUCTIVE:
                 return None
             if invalidate_memory(mid, reason=issue.code.lower()):
                 memory_heuristics.audit_log(
@@ -471,7 +527,11 @@ def _execute_rule_remediation(issue: Issue, action: str):
 
         if action == "invalidate_exact_older_memory_id":
             mid = issue.context.get("older_memory_id")
-            if not mid or not ALLOW_DESTRUCTIVE:
+            if not mid:
+                if issue.auto_resolvable and issue.context.get("invalidated"):
+                    return f"{render_issue(issue)} → resolved (informational, already invalidated)"
+                return None
+            if not ALLOW_DESTRUCTIVE:
                 return None
             if invalidate_memory(mid, reason="superseded_state_change"):
                 memory_heuristics.audit_log(
@@ -514,9 +574,12 @@ def send_telegram_notification(text):
     if not bot_token or not chat_id:
         return False
 
-    # HTML content is escaped by the caller; only our own tags are raw
+    # HTML content is escaped by the caller; truncate on a newline boundary
+    # when possible so HTML tags/entities are never split mid-token.
     if len(text) > TG_MAX_MSG_LEN:
-        text = text[:TG_MAX_MSG_LEN - 20] + "\n\n…(truncated)"
+        cut = TG_MAX_MSG_LEN - 20
+        nl = text.rfind("\n", 0, cut)
+        text = text[:nl if nl > 0 else cut] + "\n\n…(truncated)"
 
     try:
         url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
@@ -703,6 +766,9 @@ def heuristic_dedup_pass(issues, memories=None):
         are reported only.
       - Dry-run: prints proposed actions with rule identifiers, no mutation.
 
+    Returns set of invalidated memory IDs so callers can filter them before
+    subsequent passes (step 8).
+
     Research basis:
     - Hindsight blog: fact deduplication — "same claim, different wording"
     - Human-Inspired Memory: dedup-based consolidation achieves 97.2%
@@ -711,10 +777,10 @@ def heuristic_dedup_pass(issues, memories=None):
     if memories is None:
         memories = recall_all_recent()
     if len(memories) < 2:
-        return
+        return set()
 
     dup_groups = memory_heuristics.semantic_dedup(memories)
-    invalidated = 0
+    invalidated_ids: set[str] = set()
     possible_reported = 0
 
     for group in dup_groups:
@@ -747,15 +813,17 @@ def heuristic_dedup_pass(issues, memories=None):
                     reason=group["reason"],
                     replacement_id=memories[group["canonical"]]["id"],
                 )
-                invalidated += 1
+                invalidated_ids.add(mid)
 
+    invalidated = len(invalidated_ids)
     if invalidated > 0:
         issues.append(Issue(
-            code="STRONG_DUPLICATE" if invalidated else "EXACT_DUPLICATE",
+            code="STRONG_DUPLICATE",
             severity="info",
             message=f"Heuristic dedup: {invalidated} duplicate memories invalidated "
                     f"(non-destructive — retained on disk for audit)",
-            context={"scanned": len(memories), "auto_resolvable": True},
+            context={"scanned": len(memories), "invalidated": invalidated},
+            auto_resolvable=True,
         ))
     if possible_reported > 0:
         issues.append(Issue(
@@ -764,6 +832,7 @@ def heuristic_dedup_pass(issues, memories=None):
                     f"duplicate groups found — no action taken",
             auto_resolvable=True,
         ))
+    return invalidated_ids
 
 
 # === Heuristic contradiction scan (v3.0 — replaces llm_contradiction_scan) ===
@@ -787,7 +856,6 @@ def heuristic_contradiction_scan(issues, memories=None):
 
     contradictions = memory_heuristics.detect_contradictions(memories)
     invalidated = 0
-    flagged = 0
     prev_flags = load_flag_state()
     new_flags = set()
 
@@ -824,7 +892,6 @@ def heuristic_contradiction_scan(issues, memories=None):
             if fp in prev_flags:
                 continue
             new_flags.add(fp)
-            flagged += 1
             issues.append(Issue(
                 code="CONFLICT_FLAG_HUMAN", severity="warning",
                 message=f"Contradiction scan: {c['type']} needs review — "
@@ -837,18 +904,17 @@ def heuristic_contradiction_scan(issues, memories=None):
             code="STATE_CHANGE_HIGH_CONFIDENCE", severity="info",
             message=f"Contradiction scan: {invalidated} stale state-change memories "
                     f"invalidated (recency-wins, high confidence only)",
+            context={"invalidated": invalidated},
             auto_resolvable=True,
         ))
     if new_flags:
         save_flag_state(prev_flags | new_flags)
-    if flagged and not invalidated:
-        pass  # flag issues already appended above
 
 
 def load_flag_state():
     """Load previously-reported stable-conflict fingerprints (cross-run dedup)."""
     try:
-        return set(json.loads(FLAG_STATE_FILE.read_text()))
+        return set(json.loads(FLAG_STATE_FILE.read_text(encoding="utf-8")))
     except Exception:
         return set()
 
@@ -862,7 +928,6 @@ def save_flag_state(flags):
 def flag_fingerprint(pair_contents):
     """Stable fingerprint for a flagged pair (order-independent, content-based)."""
     a, b = sorted(pair_contents)
-    import hashlib
     return hashlib.sha256(f"{a}||{b}".encode()).hexdigest()
 
 
@@ -872,12 +937,13 @@ def _restore_memory(memory_id: str):
     Re-validates a memory by PATCHing state back to 'valid'.
     Reads the audit log to find the before_state for verification.
     """
-    audit_entries = []
     if memory_records is not None:
-        audit_entries = memory_records.read_audit_log(limit=10, action="invalidate")
+        audit_entries = memory_records.read_audit_log(
+            limit=memory_records.AUDIT_MAX_ENTRIES, action="invalidate"
+        )
         matching = [e for e in audit_entries if e.get("memory_id", "").startswith(memory_id)]
         if matching:
-            entry = matching[-1]  # most recent
+            entry = matching[0]  # read_audit_log returns newest-first
             print(f"Found audit entry: {entry.get('timestamp')} — {entry.get('reason')}")
             print(f"  Before state: {entry.get('before_state')}")
 
@@ -1009,9 +1075,10 @@ def _run_smoke_tests(args, issues, final):
     # --- Retain smoke-test (silent write-failure check) -------------
     if not _is_dry_run(args):
         try:
+            today_utc = time.strftime("%Y-%m-%d", time.gmtime())
             _, ret = http("POST", f"/v1/default/banks/{BANK}/memories", timeout=120,
                           body={"items": [{
-                              "content": f"daily memory optimization smoke test {time.strftime('%Y-%m-%d')}",
+                              "content": f"daily memory optimization smoke test {today_utc}",
                               "tags": [SMOKE_TEST_TAG],
                           }]})
             usage = (ret.get("usage") or {})
@@ -1049,7 +1116,9 @@ def _check_bank_stats(issues):
         prev_failed = 0
         if STATE_FILE.exists():
             with contextlib.suppress(Exception):
-                prev_failed = int(json.loads(STATE_FILE.read_text()).get("failed_operations", 0))
+                prev_failed = int(
+                    json.loads(STATE_FILE.read_text(encoding="utf-8")).get("failed_operations", 0)
+                )
         if failed >= FAILED_OPS_WARN or failed > prev_failed:
             issues.append(Issue(
                 code="L2_FAILED_OPERATIONS_INCREASED", severity="warning",
@@ -1083,15 +1152,20 @@ def _run_heuristic_passes(args, issues):
 
         # 6. Meta-maintenance records + shared recall set
         memories = recall_all_recent()
+        fetched_count = len(memories)
         scan_cursor_new_offset = _pending_scan_cursor_offset
         if memories:
             if not dry:
                 invalidate_meta_memories(memories, issues)
-            # 8. Filter invalidated records before the scans
+            # Filter meta-memories before dedup/contradiction scans
             memories = [m for m in memories if not META_MEMORY_RE.search(m["content"])]
 
         # 7. Exact + strong heuristic dedup
-        heuristic_dedup_pass(issues, memories=memories)
+        dedup_invalidated = heuristic_dedup_pass(issues, memories=memories) or set()
+
+        # 8. Filter records invalidated in step 7 before contradiction scan
+        if dedup_invalidated:
+            memories = [m for m in memories if m["id"] not in dedup_invalidated]
 
         # 9-10. Structured contradiction detection
         heuristic_contradiction_scan(issues, memories=memories)
@@ -1099,7 +1173,7 @@ def _run_heuristic_passes(args, issues):
         # Commit the scan cursor only after the batch was fully processed
         # (crash safety: a failed run re-examines the same slice).
         if not dry and scan_cursor_new_offset is not None and memory_records is not None:
-            memory_records.commit_scan_cursor(scan_cursor_new_offset, len(memories))
+            memory_records.commit_scan_cursor(scan_cursor_new_offset, fetched_count)
     except Exception as e:
         issues.append(Issue(
             code="HEURISTIC_PASS_FAILED", severity="warning",
@@ -1110,9 +1184,14 @@ def _run_heuristic_passes(args, issues):
 def _get_hindsight_version():
     """Fetch Hindsight API version as a comparable tuple."""
     _, ver = http("GET", "/version", timeout=30)
-    api_version = ver.get("api_version", "0.0.0")
-    version_parts = tuple(int(x) for x in api_version.split(".")[:3] if x.isdigit())
-    return api_version, version_parts
+    api_version = str(ver.get("api_version", "0.0.0"))
+    cleaned = api_version.lstrip("vV")
+    parts: list[int] = []
+    for seg in cleaned.split(".")[:3]:
+        m = re.match(r"^(\d+)", seg)
+        if m:
+            parts.append(int(m.group(1)))
+    return api_version, tuple(parts)
 
 
 def _detect_stale_pages(pages, version_parts, api_version):
@@ -1173,6 +1252,7 @@ L3_STALE_TRIGGER = 5            # run lint when >= this many active pages are st
 LINT_TIMEOUT_S = 300            # five-minute timeout on the lint pass
 LINT_SAMPLE_ISSUES = 3          # max representative issues reported
 LINT_ISSUE_KEYS = ("error", "warning", "info")   # lint JSON severity keys
+_FM_HEAD_BYTES = 4096           # max header bytes read when probing frontmatter
 
 # Frontmatter `updated:` value patterns (stdlib-only parsing — no yaml dep)
 _FM_UPDATED_RE = re.compile(
@@ -1182,14 +1262,33 @@ _FM_UPDATED_RE = re.compile(
 )
 
 
+def _extract_frontmatter_block(text: str) -> str:
+    """Return the YAML frontmatter block if text starts with '---', else ''."""
+    if not text.startswith("---"):
+        return ""
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return ""
+    fm_lines: list[str] = []
+    for line in lines[1:]:
+        if line.strip() == "---":
+            return "\n".join(fm_lines)
+        fm_lines.append(line)
+    return ""
+
+
 def _parse_frontmatter_updated(text):
     """Return epoch seconds for frontmatter `updated`, or None when absent/invalid.
 
     Accepts date-only (YYYY-MM-DD) or datetime (ISO `T` or space separator)
-    values. Timezone offsets are ignored (local-time assumption) — staleness
-    of 90+ days is insensitive to sub-day precision.
+    values inside the opening YAML frontmatter block (`--- ... ---`).
+    Timezone offsets are ignored (local-time assumption) — staleness of
+    90+ days is insensitive to sub-day precision.
     """
-    m = _FM_UPDATED_RE.search(text)
+    fm = _extract_frontmatter_block(text)
+    if not fm:
+        return None
+    m = _FM_UPDATED_RE.search(fm)
     if not m:
         return None
     date_s, time_s = m.group(1), m.group(2)
@@ -1222,7 +1321,9 @@ def _page_age_days(path, now=None):
     """Page age in days: frontmatter `updated` when valid, else file mtime."""
     now = time.time() if now is None else now
     try:
-        fm_ts = _parse_frontmatter_updated(path.read_text(encoding="utf-8", errors="replace"))
+        with open(path, encoding="utf-8", errors="replace") as f:
+            head = f.read(_FM_HEAD_BYTES)
+        fm_ts = _parse_frontmatter_updated(head)
     except OSError:
         fm_ts = None
     ts = fm_ts if fm_ts is not None and fm_ts <= now + 86400 else path.stat().st_mtime
@@ -1262,9 +1363,13 @@ def _run_lint_command(wiki_dir):
     """
     import shutil  # nosec B404 (fixed argv lint commands, no user input)
     import subprocess  # nosec B404
+    python_bin = sys.executable or "python3"
     for cmd in _build_lint_commands(wiki_dir):
         try:
-            if cmd[0] != sys.executable and not shutil.which(cmd[0]):
+            if cmd[0] == python_bin:
+                if len(cmd) < 2 or not Path(cmd[1]).is_file():
+                    continue
+            elif not shutil.which(cmd[0]):
                 continue
             proc = subprocess.run(  # nosec B603 (fixed argv, no shell)
                 cmd, capture_output=True, text=True, timeout=LINT_TIMEOUT_S,
@@ -1275,6 +1380,11 @@ def _run_lint_command(wiki_dir):
         except OSError:
             continue
     return None, None
+
+
+def _is_plain_int(value: Any) -> TypeGuard[int]:
+    """True for int values excluding bool (since bool subclasses int in Python)."""
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _extract_lint_counts(payload):
@@ -1290,7 +1400,7 @@ def _extract_lint_counts(payload):
     # Pages scanned: common key names, else count of a pages/files array
     for key in ("pages_scanned", "pages", "scanned", "total_pages", "files_scanned"):
         v = payload.get(key)
-        if isinstance(v, int):
+        if _is_plain_int(v):
             pages_scanned = v
             break
     if pages_scanned is None:
@@ -1300,10 +1410,11 @@ def _extract_lint_counts(payload):
                 pages_scanned = len(v)
                 break
 
-    # Counts: top-level ints, nested summary dicts, or issue lists
+    # Counts: top-level ints, nested summary dicts, or issue lists (merged
+    # via max so payloads containing BOTH summary and issues never double-count).
     for sev in LINT_ISSUE_KEYS:
         v = payload.get(sev)
-        if isinstance(v, int):
+        if _is_plain_int(v):
             counts[sev] = v
         elif isinstance(v, list):
             counts[sev] = len(v)
@@ -1312,7 +1423,7 @@ def _extract_lint_counts(payload):
         if isinstance(sub, dict):
             for sev in LINT_ISSUE_KEYS:
                 v = sub.get(sev)
-                if isinstance(v, int):
+                if _is_plain_int(v):
                     counts[sev] = max(counts[sev], v)
                 elif isinstance(v, list):
                     counts[sev] = max(counts[sev], len(v))
@@ -1322,10 +1433,13 @@ def _extract_lint_counts(payload):
         if isinstance(v, list) and issues_list is None:
             issues_list = v
     if issues_list is not None:
+        list_counts = {k: 0 for k in LINT_ISSUE_KEYS}
         for item in issues_list:
             item_sev = (item.get("severity") or item.get("level")) if isinstance(item, dict) else None
-            if item_sev in counts:
-                counts[item_sev] += 1
+            if item_sev in list_counts:
+                list_counts[item_sev] += 1
+        for sev in LINT_ISSUE_KEYS:
+            counts[sev] = max(counts[sev], list_counts[sev])
     return pages_scanned, counts
 
 
@@ -1346,7 +1460,7 @@ def _extract_lint_issues(payload, limit=LINT_SAMPLE_ISSUES):
                            or item.get("rule") or item.get("title") or "unspecified issue")
                     page = (item.get("page") or item.get("file")
                             or item.get("path") or item.get("title"))
-                    out.append(f"{msg} [{sev}]" if page is None
+                    out.append(f"{msg} [{sev}]" if page is None or page == msg
                                else f"{page}: {msg} [{sev}]")
             return out
     return []
@@ -1418,9 +1532,14 @@ def _report_lint_result(wiki_dir, stale_count, total, issues):
 def _check_l3_wiki(issues):
     """Step 12: L3 wiki lint trigger — full lint pass on >= 5 stale active pages."""
     try:
+        seen_dirs: set[Path] = set()
         for wiki_dir in (KB_DIR, WIKI_DIR):
             if not wiki_dir.exists():
                 continue
+            resolved = wiki_dir.resolve()
+            if resolved in seen_dirs:
+                continue
+            seen_dirs.add(resolved)
             stale, pages = _find_stale_pages(wiki_dir)
             if len(stale) >= L3_STALE_TRIGGER:
                 _report_lint_result(wiki_dir, len(stale), len(pages), issues)
@@ -1434,7 +1553,7 @@ def _check_l3_wiki(issues):
 def _check_local_memory(args, issues):
     """Step 13: Local memory capacity check."""
     try:
-        if MEM_FILE.exists():
+        if MEM_CAP > 0 and MEM_FILE.exists():
             content = MEM_FILE.read_text(encoding="utf-8")
             n = len(content)
             pct = n / MEM_CAP
@@ -1445,7 +1564,7 @@ def _check_local_memory(args, issues):
                     code="L1_MEMORY_NEAR_CAPACITY", severity="warning",
                     message=f"MEMORY.md at {n}/{MEM_CAP} chars ({int(pct*100)}%) — approaching capacity",
                 ))
-        if USER_FILE.exists():
+        if USER_CAP > 0 and USER_FILE.exists():
             content = USER_FILE.read_text(encoding="utf-8")
             n = len(content)
             pct = n / USER_CAP
@@ -1564,7 +1683,8 @@ _current_args = argparse.Namespace(dry_run=False)
 
 
 def main():
-    global ALLOW_DESTRUCTIVE, _current_args
+    global ALLOW_DESTRUCTIVE, _current_args, _RUN_START
+    _RUN_START = time.time()
 
     parser = argparse.ArgumentParser(description="Daily memory optimization (v3.0 rule-based)")
     parser.add_argument("--allow-destructive", action="store_true",

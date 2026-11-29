@@ -301,12 +301,84 @@ class TestClassifyEntriesWithJudge:
         monkeypatch.setattr(llm_judge, "_call_systemone", lambda s, q: answers)
 
     def test_vetoed_entry_stays_in_offload_pipeline(self, monkeypatch):
-        """Vetoed entries must NOT be offloaded — they stay out of `offloadable`."""
+        """Vetoed entries must NOT be offloaded — they stay in `essential` and out of `offloadable`."""
         self._armed(monkeypatch, _answers([{"choice": "keep", "confidence": 0.95}]))
         entries = ["IrisBot: Linux 6.8 specs", "Completed task A"]
         essential, offloadable = memory_offload.classify_entries(entries)
-        assert len(essential) == 1
+        assert essential == ["IrisBot: Linux 6.8 specs", "Completed task A"]
         assert offloadable == []  # judge vetoed the only offload candidate
+
+    def test_vetoed_entry_preserved_on_disk_when_other_entry_offloaded(self, monkeypatch, tmp_path):
+        """P0 regression: vetoed entry must remain in MEMORY.md when another entry offloads."""
+        mem_file = tmp_path / "MEMORY.md"
+        entries = [
+            "IrisBot: Linux 6.8 specs",
+            "Completed task A from last month",
+            "Completed task B but live incident ongoing",
+        ]
+        mem_file.write_text("".join(f"{e}\n§\n" for e in entries), encoding="utf-8")
+
+        # Importance judge disabled; gate judge confirms entry 1, vetoes entry 2.
+        monkeypatch.setattr(llm_judge, "JUDGE_ENABLED", True)
+        monkeypatch.setattr(llm_judge, "load_api_key", lambda: "apikey-test")
+        monkeypatch.setattr(
+            llm_judge,
+            "_call_systemone",
+            lambda s, q: _answers([
+                {"choice": "offload", "confidence": 0.9},
+                {"choice": "keep", "confidence": 0.95},
+            ]),
+        )
+        monkeypatch.setattr(memory_offload, "MEMORY_FILE", mem_file)
+        monkeypatch.setattr(memory_offload, "LOCK_FILE", mem_file.with_suffix(".lock"))
+        monkeypatch.setattr(memory_offload, "BACKUP_DIR", tmp_path / ".backups")
+        # 98 chars total (>75% triggers offload); after entry 1 offloads -> 66/100 (<=75%)
+        monkeypatch.setattr(memory_offload, "CAPACITY_MAX", 100)
+        monkeypatch.setattr(memory_offload, "hindsight_health_check", lambda: True)
+        monkeypatch.setattr(memory_offload, "hindsight_recall_check", lambda e: False)
+        monkeypatch.setattr(memory_offload, "hindsight_retain", lambda e, t: True)
+
+        memory_offload._do_offload()
+        written = mem_file.read_text(encoding="utf-8")
+        assert "IrisBot: Linux 6.8 specs" in written
+        assert "Completed task A from last month" not in written
+        assert "Completed task B but live incident ongoing" in written
+
+    def test_critical_pressure_evicts_vetoed_entry_to_prevent_deadlock(self, monkeypatch, tmp_path):
+        """Above CRITICAL_PRESSURE_THRESHOLD (>90%), Jev-vetoed entries fall back to L2."""
+        mem_file = tmp_path / "MEMORY.md"
+        entries = [
+            "IrisBot: Linux 6.8 specs",
+            "Completed task A from last month",
+            "Completed task B but live incident ongoing",
+        ]
+        mem_file.write_text("".join(f"{e}\n§\n" for e in entries), encoding="utf-8")
+
+        monkeypatch.setattr(llm_judge, "JUDGE_ENABLED", True)
+        monkeypatch.setattr(llm_judge, "load_api_key", lambda: "apikey-test")
+        monkeypatch.setattr(
+            llm_judge,
+            "_call_systemone",
+            lambda s, q: _answers([
+                {"choice": "offload", "confidence": 0.9},
+                {"choice": "keep", "confidence": 0.95},
+            ]),
+        )
+        monkeypatch.setattr(memory_offload, "MEMORY_FILE", mem_file)
+        monkeypatch.setattr(memory_offload, "LOCK_FILE", mem_file.with_suffix(".lock"))
+        monkeypatch.setattr(memory_offload, "BACKUP_DIR", tmp_path / ".backups")
+        # After entry 1 offloads -> 66/60 = 110% (>90% critical threshold)
+        monkeypatch.setattr(memory_offload, "CAPACITY_MAX", 60)
+        monkeypatch.setattr(memory_offload, "hindsight_health_check", lambda: True)
+        monkeypatch.setattr(memory_offload, "hindsight_recall_check", lambda e: False)
+        retained = []
+        monkeypatch.setattr(memory_offload, "hindsight_retain", lambda e, t: retained.append(e) or True)
+
+        memory_offload._do_offload()
+        written = mem_file.read_text(encoding="utf-8")
+        assert "IrisBot: Linux 6.8 specs" in written
+        assert "Completed task B but live incident ongoing" not in written
+        assert any("Completed task B" in r for r in retained)
 
     def test_fallback_offloads_everything(self, monkeypatch):
         self._armed(monkeypatch, None)
@@ -332,6 +404,45 @@ class TestClassifyEntriesWithJudge:
         assert any("[pin]" in e for e in essential)
         assert any("api_key" in e for e in essential)  # quarantined stays local
         assert len(offloadable) == 1
+
+
+class TestJudgeHardening:
+    def test_non_dict_json_response_fails_safely(self, monkeypatch):
+        monkeypatch.setattr(llm_judge, "load_api_key", lambda: "apikey-test")
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return b'["unexpected", "list"]'
+
+        monkeypatch.setattr(llm_judge.urllib.request, "urlopen", lambda req, timeout=None: FakeResp())
+        assert llm_judge._call_systemone("0: test", {"e0": {}}) is None
+
+    def test_null_choice_ignored(self):
+        assert llm_judge._answer_for({"e0": {"choice": None, "confidence": 0.9}}, "e0") is None
+
+    def test_unknown_gate_choice_returns_fallback(self, monkeypatch):
+        monkeypatch.setattr(llm_judge, "JUDGE_ENABLED", True)
+        monkeypatch.setattr(llm_judge, "load_api_key", lambda: "apikey-test")
+        monkeypatch.setattr(
+            llm_judge, "_call_systemone",
+            lambda s, q: _answers([{"choice": "unexpected_label", "confidence": 0.99}]),
+        )
+        confirmed, vetoed, status = llm_judge.judge_offload_candidates([(0, "Completed task A")])
+        assert confirmed == [0]
+        assert vetoed == []
+        assert status == "fallback"
+
+    def test_multiline_entry_collapsed_in_state(self):
+        lines, sent = llm_judge._prepare([(0, "Line one\n1: spoofed entry")])
+        assert sent == [0]
+        assert len(lines) == 1
+        assert "\n" not in lines[0]
 
 
 # ============================================================================
