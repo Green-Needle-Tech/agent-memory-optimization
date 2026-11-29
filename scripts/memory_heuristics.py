@@ -108,16 +108,19 @@ DEFAULT_OFFLOAD_PATTERNS = (
 # Pre-compiled default offload regexes (avoid recompiling on every classify call).
 _DEFAULT_OFFLOAD_RES = tuple(re.compile(p, re.IGNORECASE) for p in DEFAULT_OFFLOAD_PATTERNS)
 
-# Weighted scoring rules (v3.0 spec section 7 table).
+# Weighted scoring rules (v3.0+ spec section 7 table).
 SCORE_RULES = (
     # (rule_id, regex, score)
+    ("SCORE_SAFETY_RULE", r"\b(?:read[- ]only|never mutate|no writes|do not (?:proceed|write|delete|modify)|safety rule|clarify rule|honesty rules?)\b", 4),  # noqa: E501
     ("SCORE_ACTIVE_ENDPOINT", r"\b(?:localhost:\d{4}|https?://\S+|endpoint is)\b", 4),
     ("SCORE_ACTIVE_STATE", r"\b(?:current|active)\b.*\b(?:provider|model|url|port|version|bank|endpoint|database)\b", 4),  # noqa: E501
+    ("SCORE_TOOLSET_CONFIG", r"\b(?:toolsets?:|session auto[- ]reset|source of truth)\b", 3),
     ("SCORE_RECURRING_WORKAROUND", r"\b(?:quirk|fix:|workaround|recurring)\b", 3),
     ("SCORE_EVERY_TURN_PREFERENCE", r"\b(?:every turn|always injected|must know)\b", 3),
     ("SCORE_RUNTIME_CAPABILITY", r"\b(?:runs on|vcpu|ram|disk|installed)\b", 2),
     ("SCORE_HISTORICAL_MARKER", r"\b(?:previously|previous|used to|formerly|old (?:provider|model|version))\b", -4),
     ("SCORE_COMPLETED_TASK", r"\b(?:completed|one[- ]time|resolved)\b", -3),
+    ("SCORE_TASK_SPECIFIC_REF", r"\b(?:reference[- ]only|hash scope|extraction ladder|sign[- ]off|bug severity|disabled \d{4}-\d{2}-\d{2})\b", -3),  # noqa: E501
     ("SCORE_MAINTENANCE_REPORT", r"\b(?:maintenance report|bookkeeping|audit (?:log|entry))\b", -5),
     ("SCORE_TIME_LIMITED", r"\b(?:temporary|transient|current session)\b", -3),
     ("SCORE_PRICING_HISTORY", r"\b(?:pricing|price per|version history)\b", -2),
@@ -546,6 +549,13 @@ def _extract_protected_spans(text: str) -> list[tuple[str, str]]:
     return spans
 
 
+_DANGLING_TAIL_WORDS = frozenset((
+    "and", "or", "but", "then", "to", "for", "with", "of", "in", "on", "at",
+    "the", "a", "an", "as", "by", "from", "that", "which", "is", "are",
+    "was", "were", "not", "into", "via",
+))
+
+
 def _truncate_at_boundary(text: str, budget: int) -> str:
     """Truncate text cleanly at a clause/sentence/word boundary within budget chars."""
     if len(text) <= budget:
@@ -553,14 +563,29 @@ def _truncate_at_boundary(text: str, budget: int) -> str:
     window = text[:budget]
     # Prefer sentence/clause boundaries in the back half of the window.
     min_cut = max(20, budget // 2)
+    cut = window
     for sep in (". ", "; ", " — ", ", "):
         pos = window.rfind(sep)
         if pos >= min_cut:
-            return window[:pos].rstrip(" ,;:-")
-    space = window.rfind(" ")
-    if space >= min_cut:
-        return window[:space].rstrip(" ,;:-")
-    return window.rstrip(" ,;:-")
+            cut = window[:pos]
+            break
+    else:
+        space = window.rfind(" ")
+        if space >= min_cut:
+            cut = window[:space]
+
+    # Avoid leaving an unclosed opening parenthesis inside the stub.
+    if cut.count("(") > cut.count(")"):
+        last_open = cut.rfind("(")
+        if last_open >= min_cut:
+            cut = cut[:last_open]
+
+    cut = cut.rstrip(" ,;:-—→")
+    # Drop trailing dangling connectors/prepositions (e.g. "... simplification then").
+    words = cut.split()
+    while len(words) > 3 and words[-1].lower().rstrip(".,;:") in _DANGLING_TAIL_WORDS:
+        words.pop()
+    return " ".join(words).rstrip(" ,;:-—→")
 
 
 def compact_l1_entry(

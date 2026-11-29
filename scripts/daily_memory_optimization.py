@@ -385,8 +385,10 @@ def _prune_user_md(issue):
         if not entries:
             return None
 
-        # Step 1: Exact normalized and structured-claim self-dedup inside USER.md.
+        # Step 1: Exact normalized / structured-claim self-dedup + high-confidence
+        # state-change supersession inside USER.md.
         dedup_drop: set[int] = set()
+        tags = ["user-profile", "offloaded"]
         if len(entries) >= 2:
             for grp in memory_heuristics.semantic_dedup(entries):
                 if grp.get("rule") in ("DEDUP_EXACT_NORMALIZED", "DEDUP_STRUCTURED_CLAIM"):
@@ -397,25 +399,44 @@ def _prune_user_md(issue):
         if dedup_drop:
             entries = [e for i, e in enumerate(entries) if i not in dedup_drop]
 
-        cfg = memory_heuristics.load_config()
-        extra_patterns = cfg.get("offload_patterns") or []
-        offload_res = (
-            memory_heuristics._DEFAULT_OFFLOAD_RES
-            + tuple(re.compile(p, re.IGNORECASE) for p in extra_patterns)
-            if extra_patterns else memory_heuristics._DEFAULT_OFFLOAD_RES
-        )
+        superseded_drop: set[int] = set()
+        if len(entries) >= 2:
+            for conflict in memory_heuristics.detect_contradictions(entries):
+                if conflict.get("resolution") != "recency_wins" or conflict.get("confidence") != "high":
+                    continue
+                older_idx = conflict.get("older_index")
+                if older_idx is None or not (0 <= older_idx < len(entries)) or older_idx in superseded_drop:
+                    continue
+                older_entry = entries[older_idx]
+                if memory_heuristics.SECRET_RE.search(older_entry):
+                    continue
+                if _user_md_retain_l2(older_entry, tags):
+                    superseded_drop.add(older_idx)
+        if superseded_drop:
+            deduped_count += len(superseded_drop)
+            entries = [e for i, e in enumerate(entries) if i not in superseded_drop]
 
         # Step 2: Conservative classification for USER.md:
-        # Quarantine secrets and honor active pins unconditionally; only
-        # offload entries matching hard-offload patterns.
+        # Quarantine secrets and honor active pins unconditionally; offload
+        # hard-offload patterns/tags and negative-scoring non-essential items
+        # (score < 0); keep neutral/positive durable preferences in L1.
+        decisions = memory_heuristics.classify_importance_detailed(entries)
         offloadable = []
         essential = []
-        for entry in entries:
+        for d in decisions:
+            entry = entries[d.index]
             stripped = entry.strip()
-            if memory_heuristics.SECRET_RE.search(stripped) or memory_heuristics.has_active_pin(stripped):
+            if (
+                d.disposition == "quarantined"
+                or memory_heuristics.SECRET_RE.search(stripped)
+                or memory_heuristics.has_active_pin(stripped)
+            ):
                 essential.append(entry)
                 continue
-            if any(pat.search(stripped) for pat in offload_res):
+            is_hard_offload = any(
+                r in ("RULE_TAG_OFFLOAD", "RULE_OFFLOAD_PATTERN") for r in (d.matched_rules or ())
+            )
+            if d.disposition == "offloadable" and (is_hard_offload or d.score < 0):
                 offloadable.append(entry)
             else:
                 essential.append(entry)
@@ -423,7 +444,6 @@ def _prune_user_md(issue):
         # Transactional offload: retain to L2, track safety
         entries_to_keep = list(essential)
         safe_to_remove = []
-        tags = ["user-profile", "offloaded"]
         for entry in offloadable:
             if _user_md_retain_l2(entry, tags):
                 safe_to_remove.append(entry)
@@ -501,7 +521,7 @@ def _execute_rule_remediation(issue: Issue, action: str):
             if memory_offload is None:
                 return None
             used_before, _ = memory_offload.get_memory_usage()
-            memory_offload.main()
+            memory_offload.main(target="memory")
             used_after, _ = memory_offload.get_memory_usage()
             if used_after < used_before:
                 return (f"{render_issue(issue)} → resolved "
@@ -1593,7 +1613,7 @@ def _handle_memory_offload(args, issues, n, pct):
     elif not _is_dry_run(args):
         try:
             used_before, _ = memory_offload.get_memory_usage()
-            memory_offload.main()
+            memory_offload.main(target="memory")
             used_after, _ = memory_offload.get_memory_usage()
             if used_after < used_before:
                 issues.append(Issue(

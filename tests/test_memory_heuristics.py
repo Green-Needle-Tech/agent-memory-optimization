@@ -815,3 +815,27 @@ class TestL1OptimizationHelpers:
         assert mh.compact_l1_entry(already) is None
         short = "IrisBot: Linux 6.8 host"
         assert mh.compact_l1_entry(short) is None
+
+    def test_safety_toolset_and_task_ref_scoring(self):
+        entries = [
+            "Jira and Outline: READ-ONLY access only. Never mutate either system.",
+            "Clarify rule: on Slack/Telegram, if AskUser gets no response, stop.",
+            "Telegram toolsets: disabled terminal. Session auto-reset: idle after 60min.",
+            "doc-ingest skill SHA256 hash scope: extraction ladder fallback details.",
+            "ETT sign-off: reverted to multi-role tables; keep current version.",
+            "Bug severity classification (user standard; CRs not classified):",
+        ]
+        essential, offloadable = mh.classify_importance(entries)
+        assert set(essential) == {0, 1, 2}
+        assert set(offloadable) == {3, 4, 5}
+
+    def test_truncate_at_boundary_strips_dangling_words_and_unclosed_parens(self):
+        verbose = (
+            "ETT sign-off: reverted to original multi-role tables after user tried "
+            "PM-only simplification then changed mind (with extra commentary about "
+            "historical document formatting choices across multiple quarters)."
+        )
+        stub = mh.compact_l1_entry(verbose)
+        assert stub is not None
+        assert not stub.endswith(" then (details in L2)")
+        assert stub.count("(") == stub.count(")")

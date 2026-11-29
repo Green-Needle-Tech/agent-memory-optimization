@@ -1562,3 +1562,73 @@ class TestL1CapacityOptimization:
         remaining = memory_heuristics.parse_l1_entries(user_file.read_text(encoding="utf-8"))
         assert any(e.endswith("(details in L2)") for e in remaining)
         assert pinned_pref.strip() in remaining  # active pin untouched
+
+    def test_main_optimizes_both_memory_and_user_md_with_compact(self, tmp_path):
+        """memory_offload.main(target='all', force_compact=True) optimizes MEMORY.md & USER.md."""
+        mem_file = tmp_path / "MEMORY.md"
+        user_file = tmp_path / "USER.md"
+        mem_entries = [
+            "Jira and Outline: READ-ONLY access only. Never mutate either system.",
+            "  jira and outline:   READ-ONLY access only. Never mutate either system. ",  # L1 dup
+            "GNT-EAT project: AWS SaaS (acct 786359465892, ap-southeast-1, gnt-eat.com). "
+            "Atlassian: quantix-global.atlassian.net, Jira GE, Confluence QUANTIXEAT. "
+            "Jira is SOURCE OF TRUTH; local backup at /home/ubuntu/EAT-project is fallback.",
+            "doc-ingest skill SHA256 hash scope: extraction ladder fallback notes.",
+        ]
+        user_entries = [
+            "David prefers concise responses with three-line summaries in markdown format, "
+            "direct technical explanations, clickable file links, and explicit verification "
+            "output before claiming any engineering task is complete in every reply.",
+            "David prefers concise responses with three-line summaries in markdown format, "
+            "direct technical explanations, clickable file links, and explicit verification "
+            "output before claiming any engineering task is complete in every reply.",  # L1 dup
+            "ETT sign-off: reverted to multi-role tables after trial.",  # negative score -> offload
+        ]
+        mem_file.write_text("".join(f"{e}\n§\n" for e in mem_entries), encoding="utf-8")
+        user_file.write_text("".join(f"{e}\n§\n" for e in user_entries), encoding="utf-8")
+        retained = []
+
+        with patch.object(memory_offload, "MEMORY_FILE", mem_file), \
+             patch.object(memory_offload, "USER_FILE", user_file), \
+             patch.object(memory_offload, "LOCK_FILE", mem_file.with_suffix(".lock")), \
+             patch.object(memory_offload, "BACKUP_DIR", tmp_path / ".backups"), \
+             patch.object(memory_offload, "hindsight_health_check", return_value=True), \
+             patch.object(memory_offload, "hindsight_recall_check", return_value=False), \
+             patch.object(memory_offload, "hindsight_retain",
+                          side_effect=lambda c, t: retained.append((c, t)) or True):
+            res = memory_offload.main(target="all", force_compact=True)
+
+        assert res["memory"]["status"] == "ok"
+        assert res["memory"]["deduped"] == 1
+        assert res["memory"]["offloaded"] == 1
+        assert res["memory"]["compacted"] == 1
+        assert res["user"]["status"] == "ok"
+        assert res["user"]["deduped"] == 1
+        assert res["user"]["offloaded"] == 1
+        assert res["user"]["compacted"] == 1
+
+        mem_kept = memory_heuristics.parse_l1_entries(mem_file.read_text(encoding="utf-8"))
+        user_kept = memory_heuristics.parse_l1_entries(user_file.read_text(encoding="utf-8"))
+        assert len(mem_kept) == 2
+        assert any(e.startswith("GNT-EAT project:") and e.endswith("(details in L2)") for e in mem_kept)
+        assert not any("doc-ingest" in e for e in mem_kept)
+        assert len(user_kept) == 1
+        assert user_kept[0].endswith("(details in L2)")
+        assert any(tags == ["user-profile", "offloaded"] for _, tags in retained)
+
+    def test_hindsight_recall_check_handles_memories_key(self):
+        """L2 recall dedup should accept Hindsight responses keyed under 'memories'."""
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return json.dumps({
+                    "memories": [{"text": "Hindsight: port=8888"}]
+                }).encode()
+
+        with patch.object(memory_offload.urllib.request, "urlopen", return_value=FakeResp()):
+            assert memory_offload.hindsight_recall_check("Hindsight port is 8888.") is True
