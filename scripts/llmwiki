@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""llmwiki — local lint bridge for the LLM Wiki (L3 semantic memory).
+
+Implements the interface `lint --wiki-dir <dir> --json` expected by
+daily_memory_optimization.py (Step 12, L3 lint trigger).
+
+Why this wrapper exists
+-----------------------
+The npm package `llm-wiki-compiler` (the `llmwiki` binary on PATH) ships a
+lint command, but its CLI takes no `--wiki-dir` / `--json` flags and its
+page model is hard-wired to a `wiki/concepts/` + `wiki/queries/` layout.
+This wiki uses `entities/`, `concepts/`, `reference/`, `comparisons/`,
+`queries/` directly under the wiki root, so running that binary either
+errors out on unknown options (exit 1, no JSON) or scans zero pages.
+This wrapper implements the lint procedure from the llm-wiki skill against
+the wiki's actual layout, stdlib only, deterministic, read-only, and emits
+the JSON shape the maintenance script parses:
+
+    {"wiki_dir": "...", "pages_scanned": N, "issues": [
+        {"rule": "...", "severity": "error|warning|info",
+         "page": "relative/path.md", "line": N, "message": "..."}]}
+
+Exit code: 0 when the lint ran and JSON was emitted (findings are in the
+payload), non-zero only when the lint itself could not run.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+
+# Top-level meta/navigation files (not content pages).
+META_FILES = {"SCHEMA.md", "index.md", "log.md", "README.md", "MOC.md"}
+# Directories excluded from the content page scan.
+EXCLUDED_DIRS = {"raw", "_archive", ".llmwiki", ".git", ".obsidian", "__pycache__"}
+
+REQUIRED_FM_FIELDS = ("title", "created", "updated", "type", "tags", "sources")
+VALID_TYPES = {"entity", "concept", "comparison", "query", "summary"}
+MAX_PAGE_LINES = 200
+STALE_DAYS = 90
+LOG_ROTATE_ENTRIES = 500
+
+WIKILINK_RE = re.compile(r"\[\[([^\]\n]+)\]\]")
+INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
+TAXONOMY_TAG_RE = re.compile(r"^\s*[-*]\s+`([A-Za-z0-9_-]+)`")
+
+
+def slugify(text: str) -> str:
+    text = text.strip().lower()
+    text = re.sub(r"[^a-z0-9\s-]", "", text)
+    text = re.sub(r"\s+", "-", text)
+    return re.sub(r"-+", "-", text).strip("-")
+
+
+def parse_frontmatter(text: str):
+    """Return (meta dict, body str, body_start_line). Minimal YAML subset."""
+    if not text.startswith("---"):
+        return {}, text, 1
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}, text, 1
+    end = None
+    for i in range(1, len(lines)):
+        if lines[i].strip() == "---":
+            end = i
+            break
+    if end is None:
+        return {}, text, 1
+    fm_lines = lines[1:end]
+    body_start = end + 1  # 1-based line of first body line is end+2
+    meta = {}
+    current_key = None
+    for raw in fm_lines:
+        line = raw.rstrip()
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if line.lstrip().startswith("- ") and current_key is not None:
+            meta.setdefault(current_key, [])
+            if isinstance(meta[current_key], list):
+                meta[current_key].append(_scalar(line.strip()[2:]))
+            continue
+        m = re.match(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$", line)
+        if not m:
+            continue
+        key, val = m.group(1), m.group(2).strip()
+        current_key = key
+        if val.startswith("[") and val.endswith("]"):
+            inner = val[1:-1].strip()
+            meta[key] = [_scalar(p) for p in inner.split(",")] if inner else []
+        elif val == "":
+            meta[key] = []
+        else:
+            meta[key] = _scalar(val)
+    body = "\n".join(lines[end + 1:])
+    return meta, body, end + 2
+
+
+def _scalar(v: str):
+    v = v.strip()
+    if len(v) >= 2 and v[0] in "'\"" and v[-1] == v[0]:
+        v = v[1:-1]
+    if v.lower() in ("true", "false"):
+        return v.lower() == "true"
+    return v
+
+
+def parse_taxonomy(schema_path: Path) -> set[str]:
+    tags: set[str] = set()
+    try:
+        lines = schema_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return tags
+    in_section = False
+    for line in lines:
+        if line.startswith("## "):
+            in_section = line.strip().lower().startswith("## tag taxonomy")
+            continue
+        if in_section:
+            m = TAXONOMY_TAG_RE.match(line)
+            if m:
+                tags.add(m.group(1))
+    return tags
+
+
+def collect_pages(wiki_dir: Path):
+    pages = []
+    for p in sorted(wiki_dir.rglob("*.md")):
+        rel = p.relative_to(wiki_dir)
+        if any(part in EXCLUDED_DIRS for part in rel.parts[:-1]):
+            continue
+        if len(rel.parts) == 1 and rel.parts[0] in META_FILES:
+            continue
+        pages.append(p)
+    return pages
+
+
+def extract_links(text: str):
+    """Yield (target_slug_raw, line_no) for wikilinks outside code."""
+    lines = text.splitlines()
+    in_fence = False
+    for i, line in enumerate(lines, start=1):
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        cleaned = INLINE_CODE_RE.sub("", line)
+        for m in WIKILINK_RE.finditer(cleaned):
+            raw = m.group(1).split("|", 1)[0].split("#", 1)[0].strip()
+            if raw:
+                yield raw, i
+
+
+def lint_wiki(wiki_dir: Path):
+    issues = []
+
+    def add(rule, severity, page, message, line=None):
+        item = {"rule": rule, "severity": severity, "page": page, "message": message}
+        if line is not None:
+            item["line"] = line
+        issues.append(item)
+
+    pages = collect_pages(wiki_dir)
+    taxonomy = parse_taxonomy(wiki_dir / "SCHEMA.md")
+    slug_to_page = {p.stem.lower(): p for p in pages}
+
+    inbound = defaultdict(set)
+    today = datetime.now(timezone.utc).date()
+
+    # index.md entries (if present)
+    index_path = wiki_dir / "index.md"
+    index_links = set()
+    if index_path.exists():
+        try:
+            idx_text = index_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            idx_text = ""
+        for raw, line in extract_links(idx_text):
+            slug = slugify(raw)
+            index_links.add(slug)
+            if slug not in slug_to_page and raw.lower() not in slug_to_page:
+                add("index-broken-entry", "error", "index.md",
+                    f"Index links to nonexistent page [[{raw}]]", line)
+
+    for p in pages:
+        rel = p.relative_to(wiki_dir).as_posix()
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError as e:
+            add("unreadable-page", "error", rel, f"Cannot read page: {e}")
+            continue
+        meta, body, body_line = parse_frontmatter(text)
+        n_lines = len(text.splitlines())
+
+        # --- frontmatter validation ---
+        if not meta:
+            add("missing-frontmatter", "warning", rel,
+                "Page has no YAML frontmatter")
+        else:
+            missing = [f for f in REQUIRED_FM_FIELDS if f not in meta or meta[f] in ("", None)]
+            if missing:
+                add("incomplete-frontmatter", "warning", rel,
+                    "Missing frontmatter field(s): " + ", ".join(missing))
+            ptype = meta.get("type")
+            if isinstance(ptype, str) and ptype and ptype not in VALID_TYPES:
+                add("invalid-type", "warning", rel,
+                    f"Frontmatter type '{ptype}' not in {sorted(VALID_TYPES)}")
+            tags = meta.get("tags") or []
+            if isinstance(tags, str):
+                tags = [tags]
+            if taxonomy:
+                for t in tags:
+                    if isinstance(t, str) and t and t not in taxonomy:
+                        add("unknown-tag", "warning", rel,
+                            f"Tag '{t}' not in SCHEMA.md taxonomy")
+            if meta.get("contested") is True or meta.get("contradictions"):
+                add("contested-page", "warning", rel,
+                    "Page is flagged contested / has unresolved contradictions")
+            if isinstance(meta.get("confidence"), str) and meta["confidence"].lower() == "low":
+                add("low-confidence", "info", rel, "Page marked confidence: low")
+            sources = meta.get("sources")
+            if isinstance(sources, list) and len(sources) == 1 and "confidence" not in meta:
+                add("single-source-no-confidence", "info", rel,
+                    "Single-source page with no confidence field set")
+            # freshness
+            upd = meta.get("updated")
+            if isinstance(upd, str):
+                try:
+                    d = datetime.strptime(upd, "%Y-%m-%d").date()
+                    age = (today - d).days
+                    if age > STALE_DAYS:
+                        add("stale-page", "info", rel,
+                            f"Page updated {age} days ago (> {STALE_DAYS})")
+                except ValueError:
+                    add("invalid-date", "warning", rel,
+                        f"Cannot parse updated date '{upd}' (expected YYYY-MM-DD)")
+
+        # --- page size ---
+        if n_lines > MAX_PAGE_LINES:
+            add("page-too-large", "info", rel,
+                f"Page has {n_lines} lines (> {MAX_PAGE_LINES}); consider splitting")
+
+        # --- wikilinks ---
+        for raw, line in extract_links(text):
+            slug = slugify(raw)
+            target = slug if slug in slug_to_page else raw.lower()
+            if target not in slug_to_page:
+                add("broken-wikilink", "error", rel,
+                    f"Broken wikilink [[{raw}]] — no matching page", line)
+            elif target != p.stem.lower():
+                inbound[target].add(p.stem.lower())
+
+        # --- index completeness ---
+        if index_path.exists() and p.stem.lower() not in index_links:
+            add("missing-index-entry", "warning", rel,
+                "Page is not linked from index.md")
+
+    # --- orphan pages ---
+    for p in pages:
+        slug = p.stem.lower()
+        if not inbound.get(slug):
+            add("orphan-page", "warning",
+                p.relative_to(wiki_dir).as_posix(),
+                "No inbound wikilinks from other pages")
+
+    # --- log rotation ---
+    log_path = wiki_dir / "log.md"
+    if log_path.exists():
+        try:
+            entries = sum(1 for ln in log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                          if ln.startswith("## ["))
+        except OSError:
+            entries = 0
+        if entries > LOG_ROTATE_ENTRIES:
+            add("log-not-rotated", "warning", "log.md",
+                f"log.md has {entries} entries (> {LOG_ROTATE_ENTRIES}); rotate to log-YYYY.md")
+
+    return pages, issues
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="llmwiki", description="LLM Wiki lint (local bridge)")
+    sub = parser.add_subparsers(dest="command")
+    lint_p = sub.add_parser("lint", help="Lint a wiki directory")
+    lint_p.add_argument("--wiki-dir", required=True, help="Path to the wiki root")
+    lint_p.add_argument("--json", action="store_true", help="Emit JSON report")
+    args = parser.parse_args(argv)
+
+    if args.command != "lint":
+        parser.print_help(sys.stderr)
+        return 2
+
+    wiki_dir = Path(args.wiki_dir).expanduser().resolve()
+    if not wiki_dir.is_dir():
+        print(json.dumps({"error": f"wiki dir not found: {wiki_dir}"}), file=sys.stderr)
+        return 2
+
+    pages, issues = lint_wiki(wiki_dir)
+    # Most actionable first: errors, then warnings, then info (stable by page).
+    rank = {"error": 0, "warning": 1, "info": 2}
+    issues.sort(key=lambda i: (rank.get(i["severity"], 3), i["page"]))
+    payload = {
+        "wiki_dir": str(wiki_dir),
+        "pages_scanned": len(pages),
+        "issues": issues,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        counts = {"error": 0, "warning": 0, "info": 0}
+        for it in issues:
+            counts[it["severity"]] += 1
+        print(f"{len(pages)} pages scanned — {counts['error']} errors, "
+              f"{counts['warning']} warnings, {counts['info']} info")
+        for it in issues:
+            loc = it["page"] + (f":{it['line']}" if "line" in it else "")
+            print(f"  [{it['severity']}] {loc} {it['message']}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

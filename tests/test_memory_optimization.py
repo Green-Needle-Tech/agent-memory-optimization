@@ -1072,6 +1072,25 @@ class TestL3StalePageLintTrigger:
             assert all("_archive" not in s.parts for s in stale)
             assert all(s.name.lower() != "index.md" for s in stale)
 
+    def test_raw_sources_and_meta_files_excluded(self):
+        # raw/ is immutable Layer 1 source material — it must never count as
+        # a "stale active page" (it inflated L3 stale counts to 153 of 155).
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wiki = Path(tmpdir) / "kb"
+            (wiki / "concepts").mkdir(parents=True)
+            (wiki / "raw" / "articles").mkdir(parents=True)
+            old = time.time() - 120 * 86400
+            active = wiki / "concepts" / "active.md"
+            active.write_text("body\n")
+            os.utime(active, (old, old))
+            for rel in ("raw/articles/src.md", "SCHEMA.md", "log.md", "index.md"):
+                p = wiki / rel
+                p.write_text("meta/source\n")
+                os.utime(p, (old, old))
+            stale, pages = daily_memory_optimization._find_stale_pages(wiki)
+            assert pages == [active]
+            assert stale == [active]
+
     def test_four_stale_pages_do_not_run_lint(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             wiki = self._make_wiki(tmpdir, stale_count=4)
@@ -1183,12 +1202,18 @@ class TestL3StalePageLintTrigger:
                     assert issues[0].code == "L3_LINT_TIMEOUT"
 
     def test_lint_command_candidates_order(self):
-
+        tail = ["lint", "--wiki-dir", "/data/kb", "--json"]
         cmds = daily_memory_optimization._build_lint_commands(Path("/data/kb"))
-        assert cmds[0] == ["llmwiki", "lint", "--wiki-dir", "/data/kb", "--json"]
-        # fallback: python <scripts_dir>/llmwiki (same interpreter as this script)
-        assert cmds[1][0] == (sys.executable or "python3")
-        assert cmds[1][2:] == ["lint", "--wiki-dir", "/data/kb", "--json"]
+        wrapper = daily_memory_optimization.HERMES_HOME / "scripts" / "llmwiki"
+        if wrapper.exists():
+            # wrapper script preferred (npm llmwiki CLI lacks --wiki-dir/--json)
+            assert cmds[0] == [sys.executable or "python3", str(wrapper), *tail]
+            assert cmds[1] == ["llmwiki", *tail]
+        else:
+            assert cmds[0] == ["llmwiki", *tail]
+        # final fallback: python <scripts_dir>/llmwiki (same interpreter)
+        assert cmds[-1][0] == (sys.executable or "python3")
+        assert cmds[-1][2:] == tail
 
     def test_extract_lint_counts_nested_summary(self):
         payload = {"summary": {"error": 2, "warning": 3, "info": 1},

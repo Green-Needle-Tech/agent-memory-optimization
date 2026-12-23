@@ -125,6 +125,10 @@ USER_CAP = int(os.environ.get("USER_CHARS", "1375"))
 MEM_WARN = 0.90              # warn at 90% capacity
 OFFLOAD_AT = 0.90            # trigger Hindsight offload at >=90%
 KB_STALE_DAYS = 90           # L3 page staleness threshold (skill: >90 days = stale)
+# L3 page scan exclusions: raw/ = immutable Layer 1 sources (never stale content),
+# _archive/ = archived pages; root meta/navigation files are not content pages.
+WIKI_EXCLUDED_DIRS = {"raw", "_archive"}
+WIKI_META_FILES = {"index.md", "schema.md", "log.md"}
 FAILED_OPS_WARN = 10         # failed_operations count worth reporting
 KP_STALE_RATIO_WARN = 0.5    # warn when >50% of knowledge pages are stale
 KP_EXACT_CHECK_MAX = 25      # use exact per-page mental-model is_stale for KBs up to this size
@@ -1330,11 +1334,20 @@ def _is_index_page(path):
 
 
 def _collect_active_pages(wiki_dir):
-    """Active (non-archived, non-index) markdown pages under wiki_dir."""
-    return [
-        p for p in wiki_dir.rglob("*.md")
-        if "_archive" not in p.parts and not _is_index_page(p)
-    ]
+    """Active content pages under wiki_dir.
+
+    Excludes raw/ (immutable Layer 1 sources — never "stale" content pages),
+    _archive/, and the wiki meta/navigation files (index.md, SCHEMA.md, log.md).
+    """
+    out = []
+    for p in wiki_dir.rglob("*.md"):
+        rel = p.relative_to(wiki_dir)
+        if any(part in WIKI_EXCLUDED_DIRS for part in rel.parts[:-1]):
+            continue
+        if len(rel.parts) == 1 and rel.name.lower() in WIKI_META_FILES:
+            continue
+        out.append(p)
+    return out
 
 
 def _page_age_days(path, now=None):
@@ -1361,18 +1374,23 @@ def _find_stale_pages(wiki_dir):
 def _build_lint_commands(wiki_dir):
     """Lint command candidates: CLI first, then script-path fallback.
 
-    The llmwiki wrapper script lives at ~/.hermes/scripts/llmwiki. The PyPI
-    package (if installed) provides a `llmbase` CLI; our wrapper bridges the
-    `lint --wiki-dir --json` interface to it.
+    The llmwiki wrapper script lives at ~/.hermes/scripts/llmwiki. It
+    implements the `lint --wiki-dir --json` interface natively (the npm
+    `llm-wiki-compiler` binary on PATH does not accept those flags and
+    expects a different page layout, so it must NOT be preferred).
     """
-    # 1. llmwiki on PATH (symlinked wrapper or installed package)
-    # 2. python3 <scripts_dir>/llmwiki (direct script execution)
+    # 1. python3 <scripts_dir>/llmwiki (our wrapper — preferred, exists check)
+    # 2. llmwiki on PATH (wrapper or package, if it supports the flags)
+    # 3. python3 <scripts_dir>/llmwiki (fallback, unchanged argv)
     scripts_dir = HERMES_HOME / "scripts" / "llmwiki"
-    return [
-        ["llmwiki", "lint", "--wiki-dir", str(wiki_dir), "--json"],
-        [sys.executable or "python3", str(scripts_dir),
-         "lint", "--wiki-dir", str(wiki_dir), "--json"],
-    ]
+    tail = ["lint", "--wiki-dir", str(wiki_dir), "--json"]
+    py = sys.executable or "python3"
+    commands = []
+    if scripts_dir.exists():
+        commands.append([py, str(scripts_dir), *tail])
+    commands.append(["llmwiki", *tail])
+    commands.append([py, str(scripts_dir), *tail])
+    return commands
 
 
 def _run_lint_command(wiki_dir):
